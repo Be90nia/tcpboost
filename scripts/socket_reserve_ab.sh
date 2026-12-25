@@ -67,8 +67,10 @@ echo "ENV kernel=$(uname -r) memtotal_kb=$(awk '/^MemTotal:/{print $2}' /proc/me
 
 # 负载档位: 内核默认 wmem max 4MB (tcp.c:5363) 承不起预注册 8x16MB 算术, 按 tcp.sh balanced 档提为 16MB;
 # rmem 32MB 即 v7.2 默认 (tcp.c:5364), 显式钉死防漂移。tcp_mem 阈值才是预注册注入变量。
+# CC 钉 bbrplusv3: 预注册 §2 与 C1b/C2' 同基建 (deb guest 默认 cc=bbr, 实测 R1)。
 sysctl -w net.ipv4.tcp_wmem='4096 65536 16777216' >/dev/null
 sysctl -w net.ipv4.tcp_rmem='4096 131072 33554432' >/dev/null
+sysctl -w net.ipv4.tcp_congestion_control=bbrplusv3 >/dev/null 2>&1 || echo "WARN: CC=bbrplusv3 切换失败, 沿用 $(sysctl -n net.ipv4.tcp_congestion_control)"
 echo "LOAD_PROFILE tcp_wmem=$(sysctl -n net.ipv4.tcp_wmem) tcp_rmem=$(sysctl -n net.ipv4.tcp_rmem)"
 
 # lo 双腿 netem (抄自 soak_test_5h.sh: 本机包 src=dst=127.0.0.1 双向同 delay/loss)
@@ -87,8 +89,9 @@ sleep 0.5
 ss -ltn | grep -q ":$CTL_PORT " || fatal "控制流服务端未监听 :$CTL_PORT"
 
 # --- 注入 (预注册 §4 公式, MemTotal 动态算) ---
-INJ_OUT=$(LOG_DIR="$OUT" bash "$REPO/scripts/tcpmem_inject.sh" inject) || fatal "tcp_mem 注入失败"
+INJ_OUT=$(LOG_DIR="$OUT" bash "$REPO/scripts/tcpmem_inject.sh" inject 2>&1) && rc=0 || rc=$?
 echo "$INJ_OUT"
+[ "$rc" = 0 ] || fatal "tcp_mem 注入失败 (exit=$rc)"
 injected=1
 ORIG_VAL=$(sed -n 's/^INJECT orig tcp_mem=//p' <<<"$INJ_OUT")
 INJ_VAL=$(sed -n 's/^INJECT now tcp_mem=//p' <<<"$INJ_OUT")

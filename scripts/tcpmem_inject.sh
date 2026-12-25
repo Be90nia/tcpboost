@@ -34,15 +34,16 @@ case "${1:-}" in
     ;;
   inject)
     mkdir -p "$LOG_DIR"
-    local_orig=$(sysctl -n net.ipv4.tcp_mem)
-    printf '%s\n' "$local_orig" > "$LOG_DIR/tcpmem_orig.txt"
+    # v7.2 /proc/sys 回读是 TAB 分隔: 统一 read 归一化, 否则字符串比对永假 (探针轮 R1 死因)
+    read -r mn pr mx <<< "$(sysctl -n net.ipv4.tcp_mem)"
+    printf '%s %s %s\n' "$mn" "$pr" "$mx" > "$LOG_DIR/tcpmem_orig.txt"
     total_pages=$(( $(awk '/^MemTotal:/{print $2}' /proc/meminfo) / 4 )) # meminfo kB -> 页
+    echo "INJECT orig tcp_mem=$mn $pr $mx (MemTotal_pages=$total_pages)"
     read -r mn pr mx <<< "$(calc_thresholds "$total_pages")"
-    echo "INJECT orig tcp_mem=$local_orig (MemTotal_pages=$total_pages)"
     sysctl -w net.ipv4.tcp_mem="$mn $pr $mx"
-    now=$(sysctl -n net.ipv4.tcp_mem)
-    echo "INJECT now tcp_mem=$now"
-    [ "$now" = "$mn $pr $mx" ] || { echo "FATAL: 注入后复核失败"; exit 1; }
+    read -r na nb nc <<< "$(sysctl -n net.ipv4.tcp_mem)"
+    echo "INJECT now tcp_mem=$na $nb $nc"
+    [ "$na $nb $nc" = "$mn $pr $mx" ] || { echo "FATAL: 注入后复核失败 now=[$na $nb $nc] want=[$mn $pr $mx]"; exit 1; }
     ;;
   restore)
     shift
@@ -52,9 +53,9 @@ case "${1:-}" in
       set -- "$mn" "$pr" "$mx"
     fi
     sysctl -w net.ipv4.tcp_mem="$1 $2 $3"
-    now=$(sysctl -n net.ipv4.tcp_mem)
-    echo "RESTORE tcp_mem=$now"
-    [ "$now" = "$1 $2 $3" ] || { echo "FATAL: 恢复读核失败"; exit 1; }
+    read -r na nb nc <<< "$(sysctl -n net.ipv4.tcp_mem)"
+    echo "RESTORE tcp_mem=$na $nb $nc"
+    [ "$na $nb $nc" = "$1 $2 $3" ] || { echo "FATAL: 恢复读核失败 now=[$na $nb $nc] want=[$1 $2 $3]"; exit 1; }
     ;;
   *)
     usage
