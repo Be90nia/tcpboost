@@ -23,9 +23,13 @@ on:
         required: true
         default: 'c1'
       leg:
-        description: 'socket-reserve-ab: probe=A+B smoke / A / B'
+        description: 'socket-reserve-ab: probe=A+B smoke / A / B / formal(6腿串行)'
         required: false
         default: 'probe'
+      inject:
+        description: 'socket-reserve-ab: tcp_mem 注入 (1=正式轮, 0=§7 H3 无注入对照)'
+        required: false
+        default: '1'
       seed:
         description: 'socket-reserve-ab: 种子标签 (正式轮 3 种子)'
         required: false
@@ -63,7 +67,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: c1-beta-${{ inputs.mode }}-${{ inputs.beta }}-${{ inputs.label }}
+  group: c1-beta-${{ inputs.mode }}-${{ inputs.inject }}-${{ inputs.leg }}-${{ inputs.beta }}-${{ inputs.label }}
   cancel-in-progress: false
 
 jobs:
@@ -77,7 +81,7 @@ jobs:
       - name: Install QEMU + virtme-ng + iperf3 + sysstat
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 iperf3 kmod curl bc gcc ethtool sysstat
+          sudo apt-get install -y qemu-system-x86 iperf3 kmod curl bc gcc ethtool jq sysstat
           sudo pip3 install --break-system-packages virtme-ng
 
       - name: Download released kernel
@@ -123,7 +127,7 @@ jobs:
             --run "/boot/vmlinuz-$KVER" -- /bin/bash -c \
             "REPO='$GITHUB_WORKSPACE' LEG='${{ inputs.leg }}' SEED='${{ inputs.seed }}' \
              NSTREAMS='${{ inputs.soak_streams }}' LOSS='${{ inputs.soak_loss }}' DELAY_MS='${{ inputs.soak_delay_ms }}' \
-             SOAK_DURATION='${{ inputs.soak_duration }}' LOG_DIR=/var/log/tcpboost-soak \
+             SOAK_DURATION='${{ inputs.soak_duration }}' INJECT='${{ inputs.inject }}' LOG_DIR=/var/log/tcpboost-soak \
              /bin/bash $GITHUB_WORKSPACE/scripts/socket_reserve_ab.sh"
 
       - name: Probe verdict
@@ -137,7 +141,7 @@ jobs:
           echo '--- control smoke ss (tail) ---'
           tail -5 /var/log/tcpboost-soak/ctl_smoke_ss.txt 2>/dev/null || true
           test -f /var/log/tcpboost-soak/summary.txt
-          grep -q '^VERDICT_PROBE: PASS' /var/log/tcpboost-soak/summary.txt
+          grep -Eq '^(VERDICT_PROBE|VERDICT_FORMAL|VERDICT_H3): PASS' /var/log/tcpboost-soak/summary.txt
 
       - name: Upload probe artifacts
         if: always() && inputs.mode == 'socket-reserve-ab'

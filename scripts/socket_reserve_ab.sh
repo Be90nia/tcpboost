@@ -19,6 +19,8 @@ IPERF_PORT=5201
 CTL_PORT=7600
 CLI_PORT_A=7601
 CLI_PORT_B=7602
+INJECT="${INJECT:-1}" # 1=正式轮注入 (prereg §6.2); 0=无注入对照 (§7 H3 副作用回归)
+EXPECT_TB=2097152     # SO_SNDBUF 内核记录 2x (prereg §9.2): 2 x 1MB; 判定 ±2KB
 
 OUT="$LOG_DIR"
 mkdir -p "$OUT"
@@ -38,7 +40,8 @@ mem_snapshot() {
   unreclaim=$(awk '/^SUnreclaim:/ {print $2}' <<<"$mi")
   kstack=$(awk '/^KernelStack:/ {print $2}' <<<"$mi")
   vmalloc=$(awk '/^VmallocUsed:/ {print $2}' <<<"$mi")
-  tcpmem=$(awk '/^TCP:/{print $2}' /proc/sockstat 2>/dev/null)
+  # /proc/sockstat TCP 行 mem 是 alloc 后第 10 字段, 按名取值 (旧抄法取 $2 恒非数 -> 0)
+  tcpmem=$(awk '/^TCP:/{for (i = 1; i < NF; i++) if ($i == "mem") {print $(i + 1); exit}}' /proc/sockstat 2>/dev/null)
   echo "{\"epoch\":$(date +%s),\"slab_kb\":$slab,\"sunreclaim_kb\":$unreclaim,\"kstack_kb\":$kstack,\"vmalloc_kb\":$vmalloc,\"tcp_mem_pages\":${tcpmem:-0}}"
 }
 
@@ -108,6 +111,182 @@ CTL_SRV_PID=$!
 sleep 0.5
 ss -ltn | grep -q ":$CTL_PORT " || fatal "控制流服务端未监听 :$CTL_PORT"
 
+sampler() { # prereg §5: ss -tinm 每 0.5s; mem_snapshot 每 2s; $2=目录 (缺省 $OUT)
+  local end=$1 dir=${2:-$OUT} i=0
+  while [ "$(date +%s)" -lt "$end" ]; do
+    printf '@%s %s\n' "$(date +%s)" "$(date -Iseconds)" >>"$dir/ss_timeline.txt"
+    ss -tinm >>"$dir/ss_timeline.txt" 2>/dev/null
+    if [ $((i % 4)) -eq 0 ]; then mem_snapshot >>"$dir/memory.jsonl" 2>/dev/null; fi
+    i=$((i + 1))
+    sleep 0.5
+  done
+}
+ctl_ss_watch() { # 控制socket 聚焦采样: 固定本地端口 -> skmem tb (sndbuf) 断言证据
+  local end=$(( $(date +%s) + $1 + 2 ))
+  while [ "$(date +%s)" -lt "$end" ]; do
+    printf '%s %s\n' "$(date +%s)" \
+      "$(ss -Htmn state established "sport = :$2" 2>/dev/null | grep -o 'tb[0-9]*' | head -1)"
+    sleep 0.5
+  done
+}
+run_ctl() { # $1=reserve 0/1  $2=duration  $3=bind_port  $4=logfile
+  if [ "$1" = 1 ]; then
+    "$REPO/scripts/control_client" --reserve --host 127.0.0.1 --port "$CTL_PORT" --bind-port "$3" --duration "$2" >"$4" 2>&1
+  else
+    "$REPO/scripts/control_client" --host 127.0.0.1 --port "$CTL_PORT" --bind-port "$3" --duration "$2" >"$4" 2>&1
+  fi
+}
+
+# ============ 正式轮 (LEG=formal): 3 种子 x {A,B} BA 交替, 单 guest 串行 6 腿 (prereg §6.2) ============
+# INJECT=0 同结构无注入对照 = §7 H3 副作用回归 (出 VERDICT_H3)。判据阈值全部按 prereg §1, 不改。
+if [ "$LEG" = formal ]; then
+  for t in jq; do command -v "$t" >/dev/null || fatal "缺工具: $t"; done
+  LEG_PLAN="B:1 A:1 A:2 B:2 B:3 A:3" # 种子钉死常量 (prereg §5); BA/AB/BA 交替消时段偏差
+  echo "FORMAL plan=($LEG_PLAN) inject=$INJECT streams=$NSTREAMS leg=${LEG_A_SEC}s"
+  : >"$OUT/formal_metrics.txt"
+  legno=0
+  for spec in $LEG_PLAN; do
+    legno=$((legno + 1))
+    l=${spec%%:*}
+    s=${spec##*:}
+    DIR="$OUT/leg$legno-$l-s$s"
+    mkdir -p "$DIR"
+    IPERF_SRV_PIDS=()
+    IPERF_CLI_PIDS=()
+    echo "=== LEG$legno $l seed=$s start $(date -Iseconds)"
+    nstat -az >"$DIR/nstat_before.txt" 2>/dev/null
+    if [ "$INJECT" = 1 ]; then
+      INJ_OUT=$(LOG_DIR="$OUT" bash "$REPO/scripts/tcpmem_inject.sh" inject 2>&1) && lrc=0 || lrc=$?
+      echo "$INJ_OUT"
+      [ "$lrc" = 0 ] || fatal "tcp_mem 注入失败 (leg$legno exit=$lrc)"
+      injected=1
+    fi
+    for i in $(seq 1 "$NSTREAMS"); do
+      p=$((IPERF_PORT + i))
+      iperf3 -s -1 -p "$p" >"$DIR/iperf3-server-$p.log" 2>&1 &
+      IPERF_SRV_PIDS+=("$!")
+    done
+    sleep 1
+    for i in $(seq 1 "$NSTREAMS"); do
+      p=$((IPERF_PORT + i))
+      pgrep -f "iperf3 -s -1 -p $p" >/dev/null || fatal "iperf3 server $p 未启动 (leg$legno)"
+    done
+    for i in $(seq 1 "$NSTREAMS"); do
+      p=$((IPERF_PORT + i))
+      iperf3 -c 127.0.0.1 -p "$p" -t "$((LEG_A_SEC + 5))" -J >"$DIR/iperf3-stream-$i.json" 2>&1 &
+      IPERF_CLI_PIDS+=("$!")
+    done
+    sampler "$(( $(date +%s) + LEG_A_SEC + 10 ))" "$DIR" &
+    leg_sampler=$!
+    bwatch=""
+    if [ "$l" = A ]; then
+      run_ctl 0 "$LEG_A_SEC" "$CLI_PORT_A" "$DIR/ctl.log" &
+      ctlpid=$!
+    else
+      ctl_ss_watch "$LEG_A_SEC" "$CLI_PORT_B" >"$DIR/ctl_smoke_ss.txt" &
+      bwatch=$!
+      run_ctl 1 "$LEG_A_SEC" "$CLI_PORT_B" "$DIR/ctl.log" &
+      ctlpid=$!
+    fi
+    wait "$ctlpid" 2>/dev/null
+    if [ -n "$bwatch" ]; then wait "$bwatch" 2>/dev/null; else sleep 2; fi # A/B 腿同刻杀 iperf, 消 H2/H3 采样窗偏倚
+    for p in "${IPERF_CLI_PIDS[@]:-}"; do kill "$p" 2>/dev/null; done
+    kill "$leg_sampler" 2>/dev/null
+    sleep 2
+    nstat -az >"$DIR/nstat_after.txt" 2>/dev/null
+    if [ "$injected" = 1 ]; then
+      LOG_DIR="$OUT" bash "$REPO/scripts/tcpmem_inject.sh" restore 2>&1 | tail -1
+      injected=0
+    fi
+    sum=$(grep '^SUMMARY' "$DIR/ctl.log" 2>/dev/null | tail -1)
+    reqs=$(sed -n 's/.*requests=\([0-9]*\).*/\1/p' <<<"$sum"); reqs=${reqs:-0}
+    disc=$(sed -n 's/.*disconnects=\([0-9]*\).*/\1/p' <<<"$sum"); disc=${disc:-0}
+    maxms=$(sed -n 's/.*max_ms=\([-0-9]*\).*/\1/p' <<<"$sum"); maxms=${maxms:--1}
+    avgms=$(sed -n 's/.*avg_ms=\([-0-9]*\).*/\1/p' <<<"$sum"); avgms=${avgms:--1}
+    p99=$(grep -o 'ms=[0-9]*' "$DIR/ctl.log" 2>/dev/null | grep -o '[0-9]*$' | sort -n | awk '{a[NR]=$1} END{if (NR>0) print a[int((NR*99+99)/100)]}')
+    p99=${p99:--1}
+    total_bytes=0
+    for i in $(seq 1 "$NSTREAMS"); do
+      b=$(jq -r '.end.sum_sent.bytes // 0' "$DIR/iperf3-stream-$i.json" 2>/dev/null)
+      case "$b" in '' | *[!0-9]*) b=0 ;; esac
+      total_bytes=$((total_bytes + b))
+    done
+    tb_n=0
+    tb_bad=0
+    if [ "$l" = B ]; then
+      tb_n=$(grep -o 'tb[0-9]*' "$DIR/ctl_smoke_ss.txt" 2>/dev/null | wc -l)
+      tb_bad=$(grep -o 'tb[0-9]*' "$DIR/ctl_smoke_ss.txt" 2>/dev/null | awk -v e="$EXPECT_TB" '{v=substr($0,3)+0; if (v < e - 2048 || v > e + 2048) c++} END{print c+0}')
+    fi
+    mem_peak=$(sed -n 's/.*"tcp_mem_pages":\([0-9]*\).*/\1/p' "$DIR/memory.jsonl" 2>/dev/null | sort -n | tail -1)
+    mem_peak=${mem_peak:-0}
+    pb=$(nv TcpExtTCPMemoryPressures "$DIR/nstat_before.txt"); pb=${pb:-0}
+    pa=$(nv TcpExtTCPMemoryPressures "$DIR/nstat_after.txt"); pa=${pa:-0}
+    cb=$(nv TcpExtTCPMemoryPressuresChrono "$DIR/nstat_before.txt"); cb=${cb:-0}
+    ca=$(nv TcpExtTCPMemoryPressuresChrono "$DIR/nstat_after.txt"); ca=${ca:-0}
+    ab=$(nv TcpExtTCPAbortOnMemory "$DIR/nstat_after.txt"); ab=${ab:-0}
+    echo "LEG n=$legno leg=$l seed=$s pressures_diff=$((pa - pb)) chrono_diff=$((ca - cb)) aborts=$ab reqs=$reqs disc=$disc max_ms=$maxms avg_ms=$avgms p99_ms=$p99 total_bytes=$total_bytes tb_n=$tb_n tb_bad=$tb_bad mem_tcp_pages_peak=$mem_peak inject=$INJECT" | tee -a "$OUT/formal_metrics.txt"
+    [ "$legno" -lt 6 ] && { echo "COOL 30s (prereg §5 间隔)"; sleep 30; }
+  done
+
+  mrow() { grep "^LEG .*leg=$1 seed=$2 " "$OUT/formal_metrics.txt"; }
+  mfield() { sed -n "s/.*$2=\([-0-9]*\).*/\1/p" <<<"$1"; }
+  h1=PASS
+  h2=PASS
+  h4=PASS
+  h3=PASS
+  det_h1=""
+  det_h2=""
+  det_h3=""
+  for s in 1 2 3; do
+    ra=$(mrow A "$s")
+    rb=$(mrow B "$s")
+    a_abort=$(mfield "$ra" aborts); a_max=$(mfield "$ra" max_ms); a_disc=$(mfield "$ra" disc); a_req=$(mfield "$ra" reqs); a_p99=$(mfield "$ra" p99_ms); a_tot=$(mfield "$ra" total_bytes); a_mem=$(mfield "$ra" mem_tcp_pages_peak)
+    b_disc=$(mfield "$rb" disc); b_max=$(mfield "$rb" max_ms); b_req=$(mfield "$rb" reqs); b_p99=$(mfield "$rb" p99_ms); b_tot=$(mfield "$rb" total_bytes); b_mem=$(mfield "$rb" mem_tcp_pages_peak); b_tbn=$(mfield "$rb" tb_n); b_tbb=$(mfield "$rb" tb_bad)
+    # H1 (prereg §1): A 腿压力可见 (TCPAbortOnMemory>=1 或控制延迟>=5s 或断连>=1) 且 B 腿保护 (RST=0 且延迟<2s)
+    if ! { [ "$a_abort" -ge 1 ] || [ "$a_max" -ge 5000 ] || [ "$a_disc" -ge 1 ]; } || ! { [ "$b_disc" -eq 0 ] && [ "$b_max" -lt 2000 ] && [ "$b_req" -gt 0 ]; }; then
+      h1=FAIL
+      det_h1="$det_h1 s$s[A:abort=$a_abort,max=$a_max,disc=$a_disc,req=$a_req|B:disc=$b_disc,max=$b_max,req=$b_req]"
+    fi
+    # H2: B 腿数据 total <= A 腿 total x 1.05
+    ratio=0
+    [ "$a_tot" -gt 0 ] && ratio=$((b_tot * 100 / a_tot))
+    det_h2="$det_h2 s$s[A=${a_tot} B=${b_tot} ratio=${ratio}%]"
+    [ "$ratio" -gt 105 ] && h2=FAIL
+    # H4: B 腿 ss 全程 tb == 锁定值 ±2KB
+    { [ "$b_tbn" -gt 0 ] && [ "$b_tbb" -eq 0 ]; } || h4=FAIL
+    # H3 (仅无注入对照 job): 控 p99 差 <10%、数据 total 差 <2%、tcp_mem_pages 峰值差 <10%
+    if [ "$INJECT" = 0 ]; then
+      p99d=$(( (b_p99 - a_p99) * 100 / (a_p99 > 0 ? a_p99 : 1) )); p99d=$(( p99d < 0 ? -p99d : p99d ))
+      totd=$(( (b_tot - a_tot) * 100 / (a_tot > 0 ? a_tot : 1) )); totd=$(( totd < 0 ? -totd : totd ))
+      memd=$(( (b_mem - a_mem) * 100 / (a_mem > 0 ? a_mem : 1) )); memd=$(( memd < 0 ? -memd : memd ))
+      det_h3="$det_h3 s$s[p99=${a_p99}/${b_p99}(${p99d}%) tot=${a_tot}/${b_tot}(${totd}%) mem=${a_mem}/${b_mem}(${memd}%)]"
+      { [ "$p99d" -lt 10 ] && [ "$totd" -lt 2 ] && [ "$memd" -lt 10 ]; } || h3=FAIL
+    fi
+  done
+  if [ "$INJECT" = 1 ]; then
+    fv=FAIL
+    { [ "$h1" = PASS ] && [ "$h2" = PASS ] && [ "$h4" = PASS ]; } && fv=PASS
+    {
+      echo "=== FORMAL VERDICT inject=$INJECT (H3 由无注入对照 job 出 VERDICT_H3)"
+      cat "$OUT/formal_metrics.txt"
+      echo "H1=$h1 det=[$det_h1]"
+      echo "H2=$h2 det=[$det_h2]"
+      echo "H4=$h4"
+      echo "VERDICT_FORMAL: $fv"
+    } | tee "$OUT/summary.txt"
+    [ "$fv" = PASS ] || exit 1
+  else
+    {
+      echo "=== H3 REGRESSION (no inject, prereg §7)"
+      cat "$OUT/formal_metrics.txt"
+      echo "H3=$h3 det=[$det_h3]"
+      echo "VERDICT_H3: $h3"
+    } | tee "$OUT/summary.txt"
+    [ "$h3" = PASS ] || exit 1
+  fi
+  exit 0
+fi
+
 # --- 注入 (预注册 §4 公式, MemTotal 动态算) ---
 INJ_OUT=$(LOG_DIR="$OUT" bash "$REPO/scripts/tcpmem_inject.sh" inject 2>&1) && rc=0 || rc=$?
 echo "$INJ_OUT"
@@ -140,36 +319,9 @@ for i in $(seq 1 "$NSTREAMS"); do
 done
 echo "IPERF x$NSTREAMS 已启动 (${TOTAL_LOAD}s, ports $((IPERF_PORT + 1))-$((IPERF_PORT + NSTREAMS)))"
 
-sampler() { # prereg §5: ss -tinm 每 0.5s; mem_snapshot 每 2s
-  local end=$1 i=0
-  while [ "$(date +%s)" -lt "$end" ]; do
-    printf '@%s %s\n' "$(date +%s)" "$(date -Iseconds)" >>"$OUT/ss_timeline.txt"
-    ss -tinm >>"$OUT/ss_timeline.txt" 2>/dev/null
-    if [ $((i % 4)) -eq 0 ]; then mem_snapshot >>"$OUT/memory.jsonl" 2>/dev/null; fi
-    i=$((i + 1))
-    sleep 0.5
-  done
-}
-ctl_ss_watch() { # 控制socket 聚焦采样: 固定本地端口 -> skmem tb (sndbuf) 断言证据
-  local end=$(( $(date +%s) + $1 + 2 ))
-  while [ "$(date +%s)" -lt "$end" ]; do
-    printf '%s %s\n' "$(date +%s)" \
-      "$(ss -Htmn state established "sport = :$2" 2>/dev/null | grep -o 'tb[0-9]*' | head -1)"
-    sleep 0.5
-  done
-}
-
 if [ "$LEG" = probe ]; then SAMPLE_END=$(( $(date +%s) + LEG_A_SEC + SMOKE_SEC + 15 )); else SAMPLE_END=$(( $(date +%s) + LEG_A_SEC + 15 )); fi
 sampler "$SAMPLE_END" &
 SAMPLER_PID=$!
-
-run_ctl() { # $1=reserve 0/1  $2=duration  $3=bind_port  $4=logfile
-  if [ "$1" = 1 ]; then
-    "$REPO/scripts/control_client" --reserve --host 127.0.0.1 --port "$CTL_PORT" --bind-port "$3" --duration "$2" >"$4" 2>&1
-  else
-    "$REPO/scripts/control_client" --host 127.0.0.1 --port "$CTL_PORT" --bind-port "$3" --duration "$2" >"$4" 2>&1
-  fi
-}
 
 # 控制流客户端都在负载起点启动: B 腿建链即预扣 SO_RESERVE_MEM (池空闲时 ret=0; 压力态预扣被内核
 # sock_reserve_memory 拒 -ENOMEM, R2 实证) -> 握住连接穿过压力窗, smoke 窗口只做聚焦采样与断言。

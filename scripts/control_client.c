@@ -204,25 +204,36 @@ static int run_server(int port)
 			perror("accept");
 			break;
 		}
-		fprintf(stderr, "SERVER accepted fd=%d\n", c);
-		char buf[512];
-		ssize_t r;
-		while ((r = read(c, buf, sizeof buf)) > 0) {
-			ssize_t off = 0;
-			while (off < r) {
-				ssize_t w = write(c, buf + off, (size_t)(r - off));
-				if (w <= 0) {
-					fprintf(stderr, "SERVER echo write fail fd=%d errno=%d\n", c, errno);
-					off = r; /* 对端异常, 弃本连接 */
-					break;
-				}
-				off += w;
-			}
-			if (off < r)
-				break;
+		pid_t pid = fork();
+		if (pid < 0) {
+			perror("fork");
+			close(c);
+			continue;
 		}
-		fprintf(stderr, "SERVER closed fd=%d (%s)\n", c, r == 0 ? "peer_eof" : "io_error");
-		close(c);
+		if (pid == 0) {
+			/* 子进程服务单连接: 并发 echo, A/B 控制流可同时在线 (正式轮 H1 A 腿可信采数的前提) */
+			close(s);
+			char buf[512];
+			ssize_t r;
+			while ((r = read(c, buf, sizeof buf)) > 0) {
+				ssize_t off = 0;
+				while (off < r) {
+					ssize_t w = write(c, buf + off, (size_t)(r - off));
+					if (w <= 0) {
+						fprintf(stderr, "SERVER echo write fail fd=%d errno=%d\n", c, errno);
+						off = r; /* 对端异常, 弃本连接 */
+						break;
+					}
+					off += w;
+				}
+				if (off < r)
+					break;
+			}
+			fprintf(stderr, "SERVER closed fd=%d (%s)\n", c, r == 0 ? "peer_eof" : "io_error");
+			close(c);
+			_exit(0);
+		}
+		close(c); /* 父进程继续 accept; SIGCHLD=SIG_IGN 自动收尸 */
 	}
 	close(s);
 	return 0;
@@ -231,6 +242,7 @@ static int run_server(int port)
 int main(int argc, char **argv)
 {
 	signal(SIGPIPE, SIG_IGN);
+	signal(SIGCHLD, SIG_IGN); /* fork 服务端自动收尸 */
 	setvbuf(stdout, NULL, _IOLBF, 0); /* REQ/RESERVE 行随写随落盘, 客户端被杀也有半程证据 */
 	const char *host = "127.0.0.1";
 	int port = 7600, bind_port = 0, duration = 120, reserve = 0, server = 0;
