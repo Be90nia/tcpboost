@@ -1,0 +1,123 @@
+name: Socket reserve A/B probe
+
+# per-socket TCP 内存保底 A/B (prereg docs/prereg-socket-reserve-ab.md §2-§6)
+# 免内核构建: 下载 v7.2.11-tcpboost release deb, vng guest 1G/4cpu (预注册决策: 1G 使注入算术成立, 勿改 4G)。
+# leg=probe: 腿A 120s 负载 + 腿B socketopt 30s smoke (探针轮); leg=A/B: 正式轮单腿。
+# 判据: ① guest 内 TCPMemoryPressures>0 (注入有效); ② SO_RESERVE_MEM setsockopt 返回 0 且 ss -m sndbuf==锁定值。
+
+on:
+  workflow_dispatch:
+    inputs:
+      leg:
+        description: 'probe=A+B smoke / A / B'
+        required: false
+        default: 'probe'
+      seed:
+        description: '种子标签 (正式轮 3 种子)'
+        required: false
+        default: '1'
+      soak_duration:
+        description: 'CI 预算档位 (30m 探针纪律, 记录用)'
+        required: false
+        default: '30m'
+      kernel_release:
+        description: 'GitHub release tag'
+        required: false
+        default: 'v7.2.11-tcpboost'
+      streams:
+        description: 'iperf3 数据流数'
+        required: false
+        default: '8'
+      loss:
+        description: 'netem 丢包率 (探针 0%: 让 sndbuf 顶到上限, prereg §9.3)'
+        required: false
+        default: '0%'
+      delay_ms:
+        description: 'netem 单向延迟 ms'
+        required: false
+        default: '150'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: socket-reserve-${{ inputs.leg }}-${{ inputs.seed }}
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout tcpboost repo
+        uses: actions/checkout@v4
+
+      - name: Install QEMU + virtme-ng + toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 iperf3 kmod curl bc gcc iproute2
+          sudo pip3 install --break-system-packages virtme-ng
+
+      - name: Download released kernel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p artifact
+          gh release download "${{ inputs.kernel_release }}" \
+            -p 'linux-image-*.deb' -D artifact
+
+      - name: Install kernel deb and detect KVER
+        run: |
+          set -e
+          DEB="$(ls artifact/linux-image-*.deb | head -1)"
+          echo "DEB=$DEB"
+          sudo dpkg -i --force-all "$DEB" 2>&1 | tail -5 || true
+          PKG="$(dpkg -I "$DEB" | awk '/^ Package: linux-image-/{print $2; exit}')"
+          KVER="${PKG#linux-image-}"
+          echo "KVER=$KVER"
+          [ -n "$KVER" ] || { echo "FATAL: 提取 KVER 失败"; exit 1; }
+          test -f "/boot/vmlinuz-$KVER" || { echo "FATAL: vmlinuz 缺失"; exit 1; }
+          test -d "/lib/modules/$KVER" || { echo "FATAL: modules 缺失"; exit 1; }
+          echo "KVER=$KVER" >> "$GITHUB_ENV"
+
+      - name: Build control client (C, guest 无 python3 的兜底)
+        run: |
+          gcc -O2 -Wall -Wextra -o scripts/control_client scripts/control_client.c
+          file scripts/control_client
+
+      - name: Dry-run injection formula (1G=262144 pages, 验收钉死)
+        run: bash scripts/tcpmem_inject.sh dryrun 262144
+
+      - name: Run A/B in QEMU guest (1G/4cpu)
+        run: |
+          chmod +x scripts/socket_reserve_ab.sh scripts/tcpmem_inject.sh
+          sudo mkdir -p /var/log/tcpboost-soak
+          sudo env "PATH=$PATH" vng --disable-kvm --memory 1G --cpus 4 \
+            --rwdir /var/log/tcpboost-soak \
+            --run "/boot/vmlinuz-$KVER" -- /bin/bash -c \
+            "REPO='$GITHUB_WORKSPACE' LEG='${{ inputs.leg }}' SEED='${{ inputs.seed }}' \
+             NSTREAMS='${{ inputs.streams }}' LOSS='${{ inputs.loss }}' DELAY_MS='${{ inputs.delay_ms }}' \
+             SOAK_DURATION='${{ inputs.soak_duration }}' LOG_DIR=/var/log/tcpboost-soak \
+             /bin/bash $GITHUB_WORKSPACE/scripts/socket_reserve_ab.sh"
+
+      - name: Probe verdict
+        if: always()
+        run: |
+          echo '--- summary ---'
+          cat /var/log/tcpboost-soak/summary.txt || echo 'NO summary.txt (guest 提前 FATAL)'
+          echo '--- nstat key ---'
+          grep -hE 'TCPMemoryPressures|TCPAbortOnMemory|PruneCalled|RcvCollapsed' \
+            /var/log/tcpboost-soak/nstat_*.txt 2>/dev/null || true
+          echo '--- control smoke ss (tail) ---'
+          tail -5 /var/log/tcpboost-soak/ctl_smoke_ss.txt 2>/dev/null || true
+          test -f /var/log/tcpboost-soak/summary.txt
+          grep -q '^VERDICT_PROBE: PASS' /var/log/tcpboost-soak/summary.txt
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: socket-reserve-${{ inputs.leg }}-seed${{ inputs.seed }}
+          path: /var/log/tcpboost-soak/
+          retention-days: 7
+          if-no-files-found: warn
