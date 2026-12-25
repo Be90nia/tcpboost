@@ -142,7 +142,7 @@ run_ctl() { # $1=reserve 0/1  $2=duration  $3=bind_port  $4=logfile
 if [ "$LEG" = formal ]; then
   for t in jq; do command -v "$t" >/dev/null || fatal "缺工具: $t"; done
   LEG_PLAN="B:1 A:1 A:2 B:2 B:3 A:3" # 种子钉死常量 (prereg §5); BA/AB/BA 交替消时段偏差
-  echo "FORMAL plan=($LEG_PLAN) inject=$INJECT streams=$NSTREAMS leg=${LEG_A_SEC}s"
+  echo "FORMAL plan=($LEG_PLAN) inject=$INJECT streams=$NSTREAMS pages_div=${PAGES_DIV:-24} leg=${LEG_A_SEC}s"
   : >"$OUT/formal_metrics.txt"
   legno=0
   for spec in $LEG_PLAN; do
@@ -176,7 +176,7 @@ if [ "$LEG" = formal ]; then
       iperf3 -c 127.0.0.1 -p "$p" -t "$((LEG_A_SEC + 5))" -J >"$DIR/iperf3-stream-$i.json" 2>&1 &
       IPERF_CLI_PIDS+=("$!")
     done
-    sampler "$(( $(date +%s) + LEG_A_SEC + 10 ))" "$DIR" &
+    sampler "$(( $(date +%s) + LEG_A_SEC + 16 ))" "$DIR" &
     leg_sampler=$!
     bwatch=""
     if [ "$l" = A ]; then
@@ -189,7 +189,9 @@ if [ "$LEG" = formal ]; then
       ctlpid=$!
     fi
     wait "$ctlpid" 2>/dev/null
-    if [ -n "$bwatch" ]; then wait "$bwatch" 2>/dev/null; else sleep 2; fi # A/B 腿同刻杀 iperf, 消 H2/H3 采样窗偏倚
+    if [ -n "$bwatch" ]; then wait "$bwatch" 2>/dev/null; fi
+    # iperf (-t LEG+5) 自然跑完再收: 腿内中杀会使 JSON 无 end 段 -> total=0 (正式轮 R1 死因), 且 A/B 腿对齐
+    sleep 5
     for p in "${IPERF_CLI_PIDS[@]:-}"; do kill "$p" 2>/dev/null; done
     kill "$leg_sampler" 2>/dev/null
     sleep 2

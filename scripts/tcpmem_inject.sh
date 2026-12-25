@@ -11,8 +11,10 @@ usage() {
   exit 2
 }
 
+# PAGES_DIV=24 为 prereg §4 原配方; §9.3 预授权压低 PAGES_MAX 时由调用方传更大除数 (判据阈值不动)
 calc_thresholds() { # $1 = total pages
-  local pages_max=$(( $1 / 24 ))
+  local div="${PAGES_DIV:-24}"
+  local pages_max=$(( $1 / div ))
   local pages_press=$(( pages_max * 3 / 4 ))
   local pages_min=$(( pages_max / 2 ))
   echo "$pages_min $pages_press $pages_max"
@@ -22,7 +24,7 @@ case "${1:-}" in
   dryrun)
     [ $# -eq 2 ] || usage
     read -r mn pr mx <<< "$(calc_thresholds "$2")"
-    echo "DRYRUN total_pages=$2 -> tcp_mem(min pressure max) = $mn $pr $mx"
+    echo "DRYRUN total_pages=$2 div=${PAGES_DIV:-24} -> tcp_mem(min pressure max) = $mn $pr $mx"
     echo "DRYRUN in_bytes: min=$((mn*4))KB press=$((pr*4))KB max=$((mx*4))KB"
     # 自检 (验收钉死): 注入 max x 4KB < 8 流 x 16MB sndbuf = 131072KB, 否则 8 流顶不死
     if [ $(( mx * 4 )) -lt $(( 8 * 16 * 1024 )) ]; then

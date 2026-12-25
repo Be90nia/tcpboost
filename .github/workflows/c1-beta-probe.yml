@@ -30,6 +30,10 @@ on:
         description: 'socket-reserve-ab: tcp_mem 注入 (1=正式轮, 0=§7 H3 无注入对照)'
         required: false
         default: '1'
+      pages_div:
+        description: 'socket-reserve-ab: PAGES_MAX=总页数/N (24=§4 原配方; §9.3 授权压低如 48)'
+        required: false
+        default: '24'
       seed:
         description: 'socket-reserve-ab: 种子标签 (正式轮 3 种子)'
         required: false
@@ -127,7 +131,8 @@ jobs:
             --run "/boot/vmlinuz-$KVER" -- /bin/bash -c \
             "REPO='$GITHUB_WORKSPACE' LEG='${{ inputs.leg }}' SEED='${{ inputs.seed }}' \
              NSTREAMS='${{ inputs.soak_streams }}' LOSS='${{ inputs.soak_loss }}' DELAY_MS='${{ inputs.soak_delay_ms }}' \
-             SOAK_DURATION='${{ inputs.soak_duration }}' INJECT='${{ inputs.inject }}' LOG_DIR=/var/log/tcpboost-soak \
+             SOAK_DURATION='${{ inputs.soak_duration }}' INJECT='${{ inputs.inject }}' PAGES_DIV='${{ inputs.pages_div }}' \
+             LOG_DIR=/var/log/tcpboost-soak \
              /bin/bash $GITHUB_WORKSPACE/scripts/socket_reserve_ab.sh"
 
       - name: Probe verdict
