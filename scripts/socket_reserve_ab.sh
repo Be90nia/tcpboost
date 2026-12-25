@@ -17,7 +17,8 @@ LOG_DIR="${LOG_DIR:-/var/log/tcpboost-soak}"
 REPO="${REPO:?REPO 未设 (workflow 烤入 \$GITHUB_WORKSPACE)}"
 IPERF_PORT=5201
 CTL_PORT=7600
-CLI_PORT=7601
+CLI_PORT_A=7601
+CLI_PORT_B=7602
 
 OUT="$LOG_DIR"
 mkdir -p "$OUT"
@@ -67,18 +68,19 @@ echo "ENV kernel=$(uname -r) memtotal_kb=$(awk '/^MemTotal:/{print $2}' /proc/me
 
 # 负载档位: 内核默认 wmem max 4MB (tcp.c:5363) 承不起预注册 8x16MB 算术, 按 tcp.sh balanced 档提为 16MB;
 # rmem 32MB 即 v7.2 默认 (tcp.c:5364), 显式钉死防漂移。tcp_mem 阈值才是预注册注入变量。
-# CC 钉 bbrplusv3: 预注册 §2 与 C1b/C2' 同基建 (deb guest 默认 cc=bbr, 实测 R1)。
+# CC 钉 bbrplusv3 + unstick=1: 预注册 §2 与 C1b/C2' 同基建 (deb guest 默认 cc=bbr, R2 实测 DRS 64KB 钉板 rwnd_limited 84%).
 sysctl -w net.ipv4.tcp_wmem='4096 65536 16777216' >/dev/null
 sysctl -w net.ipv4.tcp_rmem='4096 131072 33554432' >/dev/null
+sysctl -w net.ipv4.tcp_rcv_ssthresh_unstick=1 >/dev/null 2>&1 || echo "WARN: unstick=1 设置失败"
 sysctl -w net.ipv4.tcp_congestion_control=bbrplusv3 >/dev/null 2>&1 || echo "WARN: CC=bbrplusv3 切换失败, 沿用 $(sysctl -n net.ipv4.tcp_congestion_control)"
 echo "LOAD_PROFILE tcp_wmem=$(sysctl -n net.ipv4.tcp_wmem) tcp_rmem=$(sysctl -n net.ipv4.tcp_rmem)"
 
-# lo 双腿 netem (抄自 soak_test_5h.sh: 本机包 src=dst=127.0.0.1 双向同 delay/loss)
-tc qdisc add dev lo root handle 1: prio bands 4 2>/dev/null
-tc qdisc add dev lo parent 1:4 handle 40: netem delay "${DELAY_MS}ms" "${DELAY_MS}ms" loss "$LOSS" 2>/dev/null
-tc filter add dev lo protocol ip parent 1:0 prio 3 u32 match ip dst 127.0.0.1 flowid 1:4 2>/dev/null
+# lo 双腿 netem: root 直挂 (R2 实证 prio+u32 组合吞控制小包) + 关 lo 卸载
+# (netem 标准配方: lo 上 TSO/GSO 大 skb 扰乱 netem 队列记账)
+ethtool -K lo tso off gso off gro off 2>/dev/null || echo "WARN: lo 卸载关闭失败, netem 行为可能异常"
+tc qdisc replace dev lo root netem delay "${DELAY_MS}ms" "${DELAY_MS}ms" loss "$LOSS" 2>/dev/null
 tc qdisc show dev lo | grep -q netem \
-  && echo "NETEM lo ${DELAY_MS}ms/${LOSS} 双腿已加" \
+  && echo "NETEM lo ${DELAY_MS}ms/${LOSS} 双腿(root)已加" \
   || echo "WARN: netem 未生效, RTT 微秒级 sndbuf 难以成长, 压力可能注不上"
 
 nstat -az >"$OUT/nstat_before.txt" 2>/dev/null || fatal "nstat 不可用"
@@ -108,7 +110,11 @@ for i in $(seq 1 "$NSTREAMS"); do
   p=$((IPERF_PORT + i))
   pgrep -f "iperf3 -s -1 -p $p" >/dev/null || fatal "iperf3 server $p 未启动"
 done
-TOTAL_LOAD=$((LEG_A_SEC + SMOKE_SEC + 5))
+if [ "$LEG" = probe ]; then
+  TOTAL_LOAD=$((LEG_A_SEC + SMOKE_SEC + 5))
+else
+  TOTAL_LOAD=$((LEG_A_SEC + 5))
+fi
 for i in $(seq 1 "$NSTREAMS"); do
   p=$((IPERF_PORT + i))
   iperf3 -c 127.0.0.1 -p "$p" -t "$TOTAL_LOAD" -J >"$OUT/iperf3-stream-$i.json" 2>&1 &
@@ -130,44 +136,63 @@ ctl_ss_watch() { # 控制socket 聚焦采样: 固定本地端口 -> skmem tb (sn
   local end=$(( $(date +%s) + $1 + 2 ))
   while [ "$(date +%s)" -lt "$end" ]; do
     printf '%s %s\n' "$(date +%s)" \
-      "$(ss -Htmn state established "sport = :$CLI_PORT" 2>/dev/null | grep -o 'tb[0-9]*' | head -1)"
+      "$(ss -Htmn state established "sport = :$2" 2>/dev/null | grep -o 'tb[0-9]*' | head -1)"
     sleep 0.5
   done
 }
 
-SAMPLE_END=$(( $(date +%s) + LEG_A_SEC + SMOKE_SEC + 15 ))
+if [ "$LEG" = probe ]; then SAMPLE_END=$(( $(date +%s) + LEG_A_SEC + SMOKE_SEC + 15 )); else SAMPLE_END=$(( $(date +%s) + LEG_A_SEC + 15 )); fi
 sampler "$SAMPLE_END" &
 SAMPLER_PID=$!
 
-run_ctl() { # $1=reserve 0/1  $2=duration  $3=logfile
+run_ctl() { # $1=reserve 0/1  $2=duration  $3=bind_port  $4=logfile
   if [ "$1" = 1 ]; then
-    "$REPO/scripts/control_client" --reserve --host 127.0.0.1 --port "$CTL_PORT" --bind-port "$CLI_PORT" --duration "$2" >"$3" 2>&1
+    "$REPO/scripts/control_client" --reserve --host 127.0.0.1 --port "$CTL_PORT" --bind-port "$3" --duration "$2" >"$4" 2>&1
   else
-    "$REPO/scripts/control_client" --host 127.0.0.1 --port "$CTL_PORT" --bind-port "$CLI_PORT" --duration "$2" >"$3" 2>&1
+    "$REPO/scripts/control_client" --host 127.0.0.1 --port "$CTL_PORT" --bind-port "$3" --duration "$2" >"$4" 2>&1
   fi
 }
 
-if [ "$LEG" = probe ] || [ "$LEG" = A ]; then
-  echo "=== LEG A start $(date -Iseconds)"
-  run_ctl 0 "$LEG_A_SEC" "$OUT/ctl-a.log"
-  nstat -az >"$OUT/nstat_after_A.txt" 2>/dev/null
+# 控制流客户端都在负载起点启动: B 腿建链即预扣 SO_RESERVE_MEM (池空闲时 ret=0; 压力态预扣被内核
+# sock_reserve_memory 拒 -ENOMEM, R2 实证) -> 握住连接穿过压力窗, smoke 窗口只做聚焦采样与断言。
+HAS_A=0
+HAS_B=0
+case "$LEG" in
+  probe) HAS_A=1; HAS_B=1 ;;
+  A) HAS_A=1 ;;
+  B) HAS_B=1 ;;
+esac
+CTL_A_PID=""
+CTL_B_PID=""
+echo "=== LOAD start $(date -Iseconds)"
+if [ "$HAS_A" = 1 ]; then
+  echo "=== LEG A (default ctl, ${LEG_A_SEC}s)"
+  run_ctl 0 "$LEG_A_SEC" "$CLI_PORT_A" "$OUT/ctl-a.log" &
+  CTL_A_PID=$!
+fi
+if [ "$HAS_B" = 1 ]; then
+  if [ "$LEG" = probe ]; then B_TOTAL=$((LEG_A_SEC + SMOKE_SEC)); else B_TOTAL=$LEG_A_SEC; fi
+  echo "=== LEG B (reserve ctl, ${B_TOTAL}s, 预扣在建链时=池空闲)"
+  run_ctl 1 "$B_TOTAL" "$CLI_PORT_B" "$OUT/ctl-b.log" &
+  CTL_B_PID=$!
+fi
+if [ "$HAS_A" = 1 ]; then
+  wait "$CTL_A_PID" 2>/dev/null
   echo "=== LEG A done $(date -Iseconds)"
 fi
+nstat -az >"$OUT/nstat_after_A.txt" 2>/dev/null
 SMOKE_WATCH=""
-if [ "$LEG" = probe ]; then
-  B_SEC=$SMOKE_SEC
-elif [ "$LEG" = B ]; then
-  B_SEC=$LEG_A_SEC
-fi
-if [ -n "${B_SEC:-}" ]; then
-  echo "=== LEG B (reserve smoke ${B_SEC}s) start $(date -Iseconds)"
-  ctl_ss_watch "$B_SEC" >"$OUT/ctl_smoke_ss.txt" &
-  SMOKE_WATCH=$!
-  run_ctl 1 "$B_SEC" "$OUT/ctl-b.log"
-  wait "$SMOKE_WATCH" 2>/dev/null
-  nstat -az >"$OUT/nstat_after_B.txt" 2>/dev/null
+if [ "$HAS_B" = 1 ]; then
+  if [ "$LEG" = probe ]; then
+    echo "=== LEG B smoke window (${SMOKE_SEC}s 聚焦采样) $(date -Iseconds)"
+    ctl_ss_watch "$SMOKE_SEC" "$CLI_PORT_B" >"$OUT/ctl_smoke_ss.txt" &
+    SMOKE_WATCH=$!
+  fi
+  wait "$CTL_B_PID" 2>/dev/null
+  [ -n "$SMOKE_WATCH" ] && wait "$SMOKE_WATCH" 2>/dev/null
   echo "=== LEG B done $(date -Iseconds)"
 fi
+nstat -az >"$OUT/nstat_after_B.txt" 2>/dev/null
 
 for p in "${IPERF_CLI_PIDS[@]:-}"; do kill "$p" 2>/dev/null; done
 [ -n "$SAMPLER_PID" ] && kill "$SAMPLER_PID" 2>/dev/null

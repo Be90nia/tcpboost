@@ -182,7 +182,7 @@ static int run_server(int port)
 		perror("bind");
 		return 1;
 	}
-	if (listen(s, 4) < 0) {
+	if (listen(s, 16) < 0) {
 		perror("listen");
 		return 1;
 	}
@@ -195,6 +195,7 @@ static int run_server(int port)
 			perror("accept");
 			break;
 		}
+		fprintf(stderr, "SERVER accepted fd=%d\n", c);
 		char buf[512];
 		ssize_t r;
 		while ((r = read(c, buf, sizeof buf)) > 0) {
@@ -202,6 +203,7 @@ static int run_server(int port)
 			while (off < r) {
 				ssize_t w = write(c, buf + off, (size_t)(r - off));
 				if (w <= 0) {
+					fprintf(stderr, "SERVER echo write fail fd=%d errno=%d\n", c, errno);
 					off = r; /* 对端异常, 弃本连接 */
 					break;
 				}
@@ -210,6 +212,7 @@ static int run_server(int port)
 			if (off < r)
 				break;
 		}
+		fprintf(stderr, "SERVER closed fd=%d (%s)\n", c, r == 0 ? "peer_eof" : "io_error");
 		close(c);
 	}
 	close(s);
