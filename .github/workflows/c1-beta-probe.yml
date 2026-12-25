@@ -1,0 +1,157 @@
+name: C1 beta probe (soak only)
+
+# mode=soak (默认): yve/c1 原三臂×两腿 soak (main 注册版行为不变)。
+# mode=qdisc-tin: qdisc 类别 tin A/B 探针 (prereg docs/prereg-qdisc-tin-ab.md §4.1)。
+#   本接线只在分支副本生效: GitHub 仅注册 default branch 上的 workflow, 新 workflow 文件未进 main 前
+#   无法被 dispatch, 故借本已注册 workflow 的分支副本 + --ref 触发 (bisect-batch2 / socket-reserve 同款先例)。
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'soak (C1 beta 配对) | qdisc-tin (类别 tin 探针)'
+        required: false
+        default: 'soak'
+      beta:
+        description: 'bbr beta (BBR_UNIT=256; 76=30%, 64=25%)'
+        required: true
+        default: '64'
+      label:
+        description: 'artifact 标签 (baseline/c1)'
+        required: true
+        default: 'c1'
+      kernel_release:
+        description: 'GitHub release tag'
+        required: false
+        default: 'v7.2.11-tcpboost'
+      soak_duration:
+        description: 'soak 时长 / tin gate 腿秒数'
+        required: false
+        default: '30m'
+      smoke_sec:
+        description: 'tin cake3 smoke 秒数'
+        required: false
+        default: '60'
+      soak_loss:
+        description: 'netem 丢包率'
+        required: false
+        default: '0.5%'
+      soak_delay_ms:
+        description: 'netem 单向延迟 ms'
+        required: false
+        default: '75'
+      soak_streams:
+        description: '并发流数'
+        required: false
+        default: '8'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: c1-beta-${{ inputs.mode }}-${{ inputs.beta }}-${{ inputs.label }}
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout tcpboost repo
+        uses: actions/checkout@v4
+
+      - name: Install QEMU + virtme-ng + iperf3 + toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 iperf3 kmod curl bc gcc ethtool jq sysstat
+          sudo pip3 install --break-system-packages virtme-ng
+
+      - name: Download released kernel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p artifact
+          gh release download "${{ inputs.kernel_release }}" \
+            -p 'linux-image-*.deb' -D artifact
+
+      - name: Install kernel deb and detect KVER
+        run: |
+          set -e
+          DEB="$(ls artifact/linux-image-*.deb | head -1)"
+          echo "DEB=$DEB"
+          sudo dpkg -i --force-all "$DEB" 2>&1 | tail -5 || true
+          PKG="$(dpkg -I "$DEB" | awk '/^ Package: linux-image-/{print $2; exit}')"
+          KVER="${PKG#linux-image-}"
+          echo "KVER=$KVER"
+          [ -n "$KVER" ] || { echo "FATAL: 提取 KVER 失败"; exit 1; }
+          test -f "/boot/vmlinuz-$KVER" || { echo "FATAL: vmlinuz 缺失"; exit 1; }
+          test -d "/lib/modules/$KVER" || { echo "FATAL: modules 缺失"; exit 1; }
+          echo "KVER=$KVER" >> "$GITHUB_ENV"
+
+      # ============ mode=qdisc-tin: 类别 tin 探针 (4G/4cpu, yve 同款资源) ============
+      - name: Build control client (C, guest 无 python3 的兜底角色)
+        if: inputs.mode == 'qdisc-tin'
+        run: |
+          gcc -O2 -Wall -Wextra -o scripts/control_client scripts/control_client.c
+          file scripts/control_client
+
+      - name: Run qdisc tin probe in QEMU guest (4G/4cpu)
+        if: inputs.mode == 'qdisc-tin'
+        run: |
+          chmod +x scripts/qdisc_tin_ab.sh
+          sudo mkdir -p /var/log/tcpboost-soak
+          sudo env "PATH=$PATH" vng --disable-kvm --memory 4G --cpus 4 \
+            --rwdir /var/log/tcpboost-soak \
+            --run "/boot/vmlinuz-$KVER" -- /bin/bash -c \
+            "REPO='$GITHUB_WORKSPACE' MODE='probe' LEG_SEC='${{ inputs.soak_duration }}' \
+             SMOKE_SEC='${{ inputs.smoke_sec }}' SHAPE_REQ='200Mbit' \
+             LOSS_PCT='${{ inputs.soak_loss }}' RTT_HALF_MS='${{ inputs.soak_delay_ms }}' \
+             OUT=/var/log/tcpboost-soak/qdisc_tin \
+             /bin/bash $GITHUB_WORKSPACE/scripts/qdisc_tin_ab.sh"
+
+      - name: Tin probe verdict
+        if: always() && inputs.mode == 'qdisc-tin'
+        run: |
+          echo '--- gate summary ---'
+          cat /var/log/tcpboost-soak/qdisc_tin/summary.txt || echo 'NO summary.txt (guest 提前 FATAL)'
+          echo '--- smoke tin counts ---'
+          tail -30 /var/log/tcpboost-soak/qdisc_tin/logs/tc_smoke.txt 2>/dev/null || true
+          test -f /var/log/tcpboost-soak/qdisc_tin/summary.txt
+          grep -Eq '^GATE_VERDICT: GATE_(PARKED|CONTINUE)' /var/log/tcpboost-soak/qdisc_tin/summary.txt
+          grep -q '^TIN_CHECK: OK' /var/log/tcpboost-soak/qdisc_tin/summary.txt
+
+      - name: Upload tin probe artifacts
+        if: always() && inputs.mode == 'qdisc-tin'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qdisc-tin-probe-${{ inputs.label }}
+          path: /var/log/tcpboost-soak/qdisc_tin/
+          retention-days: 7
+          if-no-files-found: warn
+
+      # ============ mode=soak: 原 C1 beta 配对跑法 (行为等价不变) ============
+      - name: Run soak in QEMU
+        if: inputs.mode != 'qdisc-tin'
+        run: |
+          chmod +x scripts/soak_*.sh
+          sudo mkdir -p /var/log/tcpboost-soak
+          sudo env "PATH=$PATH" vng --disable-kvm --memory 4G --cpus 4 \
+            --rwdir /var/log/tcpboost-soak \
+            --run "/boot/vmlinuz-$KVER" -- /bin/bash -c \
+            "sysctl -w net.ipv4.tcp_rcv_ssthresh_unstick=1 && \
+             DURATION='${{ inputs.soak_duration }}' NSTREAMS='${{ inputs.soak_streams }}' \
+             LOSS='${{ inputs.soak_loss }}' DELAY_MS='${{ inputs.soak_delay_ms }}' \
+             CC='bbrplusv3' SAMPLE_INTERVAL=30 \
+             KALMAN_EN=1 PI_EN=1 \
+             BETA='${{ inputs.beta }}' MIN_PACING_RATE='${{ inputs.min_pacing_rate || 0 }}' \
+             C2_EARLY_PROBE='0' \
+             /bin/bash $GITHUB_WORKSPACE/scripts/soak_test_5h.sh"
+
+      - name: Upload soak artifacts
+        if: inputs.mode != 'qdisc-tin'
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-${{ inputs.label }}-beta${{ inputs.beta }}
+          path: /var/log/tcpboost-soak/
+          retention-days: 7
+          if-no-files-found: warn
