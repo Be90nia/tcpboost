@@ -85,6 +85,24 @@ tc qdisc show dev lo | grep -q netem \
 
 nstat -az >"$OUT/nstat_before.txt" 2>/dev/null || fatal "nstat 不可用"
 
+# guest 无 memcg socket 记账时 SO_RESERVE_MEM 走 sock.c EOPNOTSUPP 分支恒拒 (R3 实证池空闲也 -1):
+# 挂 cgroup2 + 开 memory 控制器 + 把本 shell 移入子 cgroup (prereg §9.2 语义完整性核对)。失败则 WARN 继续 honestly FAIL。
+CG_OK=0
+if [ -f /sys/fs/cgroup/cgroup.subtree_control ] || mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null; then
+  if [ -f /sys/fs/cgroup/cgroup.subtree_control ]; then
+    mkdir -p /sys/fs/cgroup/init
+    # no-internal-process 约束: 先把 root 内进程挪进 init/ 再开控制器
+    while read -r pid; do
+      [ -n "$pid" ] && echo "$pid" > /sys/fs/cgroup/init/cgroup.procs 2>/dev/null
+    done < /sys/fs/cgroup/cgroup.procs
+    if echo +memory > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null; then
+      mkdir -p /sys/fs/cgroup/init/ctl && echo $$ > /sys/fs/cgroup/init/ctl/cgroup.procs 2>/dev/null && CG_OK=1
+    fi
+  fi
+fi
+echo "MEMCG socket 记账 ok=$CG_OK controllers=$(cat /sys/fs/cgroup/cgroup.controllers 2>/dev/null || echo '?')"
+[ "$CG_OK" = 1 ] || echo "WARN: memcg 未启用, SO_RESERVE_MEM 将 -EOPNOTSUPP (判据②前半必挂)"
+
 "$REPO/scripts/control_client" --server --port "$CTL_PORT" >"$OUT/ctl-server.log" 2>&1 &
 CTL_SRV_PID=$!
 sleep 0.5
@@ -223,7 +241,7 @@ crit1=FAIL
 expect_tb=2097152 # SO_SNDBUF 内核记录 2x (prereg §9.2): 2 x 1MB; 判定 ±2KB
 crit2="N/A(no-B-leg)"
 snd_ret=""; mem_ret=""; const_val=""; tb_n=0; tb_bad=0; tb_vals=""
-if [ -n "${B_SEC:-}" ]; then
+if [ "$HAS_B" = 1 ]; then
   snd_ret=$(grep -o 'sndbuf_ret=[-0-9]*' "$OUT/ctl-b.log" 2>/dev/null | head -1 | cut -d= -f2)
   mem_ret=$(grep -o 'reserve_ret=[-0-9]*' "$OUT/ctl-b.log" 2>/dev/null | head -1 | cut -d= -f2)
   const_val=$(grep -o 'SO_RESERVE_MEM=[0-9]*' "$OUT/ctl-b.log" 2>/dev/null | head -1 | cut -d= -f2)

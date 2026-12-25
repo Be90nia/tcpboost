@@ -117,6 +117,15 @@ static int run_client(const char *host, int port, int bind_port, int reserve, in
 			fprintf(stderr, "EVENT connected seq=%u reserve=%d\n", seq, reserve);
 		}
 		long long t0 = mono_ms();
+		/* 先发后收: 请求-响应循环的发送半程 */
+		if (write(s, "PING\n", 5) != 5) {
+			fprintf(stderr, "EVENT write_fail seq=%u errno=%d (%s)\n", seq, errno, strerror(errno));
+			close(s);
+			s = -1;
+			disc++;
+			sleep_ms(REQ_INTERVAL_S * 1000);
+			continue;
+		}
 		char resp[5];
 		ssize_t got = 0;
 		while (got < (ssize_t)sizeof resp) {
@@ -222,6 +231,7 @@ static int run_server(int port)
 int main(int argc, char **argv)
 {
 	signal(SIGPIPE, SIG_IGN);
+	setvbuf(stdout, NULL, _IOLBF, 0); /* REQ/RESERVE 行随写随落盘, 客户端被杀也有半程证据 */
 	const char *host = "127.0.0.1";
 	int port = 7600, bind_port = 0, duration = 120, reserve = 0, server = 0;
 
