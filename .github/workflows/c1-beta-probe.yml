@@ -1,12 +1,19 @@
 name: C1 beta probe (soak only)
 
-# 免内核构建: 直接下载已发布 v7.2.11-tcpboost deb, 只跑 QEMU soak。
-# 目的: beta=76 (基线) vs beta=64 (C1 更浅削减) 的 30m 配对。
-# 预注册判据见 docs/68m-optimization-space.md。
+# 免内核构建: 直接下载已发布 v7.2.11-tcpboost deb, 只跑 QEMU。
+# mode=soak (默认): beta=76 (基线) vs beta=64 (C1 更浅削减) 的 30m 配对。预注册判据见 docs/68m-optimization-space.md。
+# mode=socket-reserve-ab: per-socket TCP 内存保底 A/B 探针 (prereg docs/prereg-socket-reserve-ab.md §6)。
+#   本接线只在分支副本生效: GitHub 仅注册 default branch 上的 workflow, 新 workflow 文件未进 main 前
+#   无法被 dispatch, 故探针轮借本已注册 workflow 的分支副本 + --ref 触发 (bisect-batch2 同款先例)。
+#   main 上的本文件不受影响 (mode 缺省 soak, 行为等价)。
 
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: 'soak (C1 beta 配对) | socket-reserve-ab (内存保底 A/B 探针)'
+        required: false
+        default: 'soak'
       beta:
         description: 'bbr beta (BBR_UNIT=256; 76=30%, 64=25%)'
         required: true
@@ -15,16 +22,24 @@ on:
         description: 'artifact 标签 (baseline/c1)'
         required: true
         default: 'c1'
+      leg:
+        description: 'socket-reserve-ab: probe=A+B smoke / A / B'
+        required: false
+        default: 'probe'
+      seed:
+        description: 'socket-reserve-ab: 种子标签 (正式轮 3 种子)'
+        required: false
+        default: '1'
       kernel_release:
         description: 'GitHub release tag'
         required: false
         default: 'v7.2.11-tcpboost'
       soak_duration:
-        description: 'soak 时长'
+        description: 'soak 时长 / CI 预算档位'
         required: false
         default: '30m'
       soak_loss:
-        description: 'netem 丢包率'
+        description: 'netem 丢包率 (socket-reserve-ab 探针传 0%: 让 sndbuf 顶到上限, prereg §9.3)'
         required: false
         default: '0.5%'
       soak_delay_ms:
@@ -48,7 +63,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: c1-beta-${{ inputs.beta }}-${{ inputs.label }}
+  group: c1-beta-${{ inputs.mode }}-${{ inputs.beta }}-${{ inputs.label }}
   cancel-in-progress: false
 
 jobs:
@@ -62,7 +77,7 @@ jobs:
       - name: Install QEMU + virtme-ng + iperf3 + sysstat
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 iperf3 kmod curl bc sysstat
+          sudo apt-get install -y qemu-system-x86 iperf3 kmod curl bc gcc sysstat
           sudo pip3 install --break-system-packages virtme-ng
 
       - name: Download released kernel
@@ -87,7 +102,55 @@ jobs:
           test -d "/lib/modules/$KVER" || { echo "FATAL: modules 缺失"; exit 1; }
           echo "KVER=$KVER" >> "$GITHUB_ENV"
 
+      # ============ mode=socket-reserve-ab: 内存保底 A/B 探针 (1G/4cpu, 预注册决策勿改 4G) ============
+      - name: Build control client (C, guest 无 python3 的兜底)
+        if: inputs.mode == 'socket-reserve-ab'
+        run: |
+          gcc -O2 -Wall -Wextra -o scripts/control_client scripts/control_client.c
+          file scripts/control_client
+
+      - name: Dry-run injection formula (1G=262144 pages, 验收钉死)
+        if: inputs.mode == 'socket-reserve-ab'
+        run: bash scripts/tcpmem_inject.sh dryrun 262144
+
+      - name: Run socket-reserve A/B in QEMU guest (1G/4cpu)
+        if: inputs.mode == 'socket-reserve-ab'
+        run: |
+          chmod +x scripts/socket_reserve_ab.sh scripts/tcpmem_inject.sh
+          sudo mkdir -p /var/log/tcpboost-soak
+          sudo env "PATH=$PATH" vng --disable-kvm --memory 1G --cpus 4 \
+            --rwdir /var/log/tcpboost-soak \
+            --run "/boot/vmlinuz-$KVER" -- /bin/bash -c \
+            "REPO='$GITHUB_WORKSPACE' LEG='${{ inputs.leg }}' SEED='${{ inputs.seed }}' \
+             NSTREAMS='${{ inputs.soak_streams }}' LOSS='${{ inputs.soak_loss }}' DELAY_MS='${{ inputs.soak_delay_ms }}' \
+             SOAK_DURATION='${{ inputs.soak_duration }}' LOG_DIR=/var/log/tcpboost-soak \
+             /bin/bash $GITHUB_WORKSPACE/scripts/socket_reserve_ab.sh"
+
+      - name: Probe verdict
+        if: always() && inputs.mode == 'socket-reserve-ab'
+        run: |
+          echo '--- summary ---'
+          cat /var/log/tcpboost-soak/summary.txt || echo 'NO summary.txt (guest 提前 FATAL)'
+          echo '--- nstat key ---'
+          grep -hE 'TCPMemoryPressures|TCPAbortOnMemory|PruneCalled|RcvCollapsed' \
+            /var/log/tcpboost-soak/nstat_*.txt 2>/dev/null || true
+          echo '--- control smoke ss (tail) ---'
+          tail -5 /var/log/tcpboost-soak/ctl_smoke_ss.txt 2>/dev/null || true
+          test -f /var/log/tcpboost-soak/summary.txt
+          grep -q '^VERDICT_PROBE: PASS' /var/log/tcpboost-soak/summary.txt
+
+      - name: Upload probe artifacts
+        if: always() && inputs.mode == 'socket-reserve-ab'
+        uses: actions/upload-artifact@v4
+        with:
+          name: socket-reserve-${{ inputs.leg }}-seed${{ inputs.seed }}
+          path: /var/log/tcpboost-soak/
+          retention-days: 7
+          if-no-files-found: warn
+
+      # ============ mode=soak: 原 C1 beta 配对跑法 (行为等价不变) ============
       - name: Run soak in QEMU
+        if: inputs.mode != 'socket-reserve-ab'
         run: |
           chmod +x scripts/soak_*.sh
           sudo mkdir -p /var/log/tcpboost-soak
@@ -104,7 +167,7 @@ jobs:
              /bin/bash $GITHUB_WORKSPACE/scripts/soak_test_5h.sh"
 
       - name: Upload soak artifacts
-        if: always()
+        if: inputs.mode != 'socket-reserve-ab'
         uses: actions/upload-artifact@v4
         with:
           name: soak-${{ inputs.label }}-beta${{ inputs.beta }}
