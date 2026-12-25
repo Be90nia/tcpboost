@@ -40,8 +40,8 @@ mem_snapshot() {
   unreclaim=$(awk '/^SUnreclaim:/ {print $2}' <<<"$mi")
   kstack=$(awk '/^KernelStack:/ {print $2}' <<<"$mi")
   vmalloc=$(awk '/^VmallocUsed:/ {print $2}' <<<"$mi")
-  # /proc/sockstat TCP 行 mem 是 alloc 后第 10 字段, 按名取值 (旧抄法取 $2 恒非数 -> 0)
-  tcpmem=$(awk '/^TCP:/{for (i = 1; i < NF; i++) if ($i == "mem") {print $(i + 1); exit}}' /proc/sockstat 2>/dev/null)
+  # 真身是 /proc/net/sockstat (soak24h 抄来的 /proc/sockstat 不存在 -> 恒 0); mem 按名取值
+  tcpmem=$(awk '/^TCP:/{for (i = 1; i < NF; i++) if ($i == "mem") {print $(i + 1); exit}}' /proc/net/sockstat 2>/dev/null)
   echo "{\"epoch\":$(date +%s),\"slab_kb\":$slab,\"sunreclaim_kb\":$unreclaim,\"kstack_kb\":$kstack,\"vmalloc_kb\":$vmalloc,\"tcp_mem_pages\":${tcpmem:-0}}"
 }
 
@@ -173,7 +173,8 @@ if [ "$LEG" = formal ]; then
     done
     for i in $(seq 1 "$NSTREAMS"); do
       p=$((IPERF_PORT + i))
-      iperf3 -c 127.0.0.1 -p "$p" -t "$((LEG_A_SEC + 5))" -J >"$DIR/iperf3-stream-$i.json" 2>&1 &
+      # stderr 分流: 混进 json 的 iperf_errexit 尾行会让 jq 解析失败 -> total=0 (正式轮 R1/R2 死因)
+      iperf3 -c 127.0.0.1 -p "$p" -t "$((LEG_A_SEC + 5))" -J >"$DIR/iperf3-stream-$i.json" 2>"$DIR/iperf3-stream-$i.err" &
       IPERF_CLI_PIDS+=("$!")
     done
     sampler "$(( $(date +%s) + LEG_A_SEC + 16 ))" "$DIR" &
@@ -211,6 +212,10 @@ if [ "$LEG" = formal ]; then
     for i in $(seq 1 "$NSTREAMS"); do
       b=$(jq -r '.end.sum_sent.bytes // 0' "$DIR/iperf3-stream-$i.json" 2>/dev/null)
       case "$b" in '' | *[!0-9]*) b=0 ;; esac
+      if [ "$b" = 0 ]; then # jq 兜底: 直接抓 sum_sent 块首 bytes
+        b=$(sed -n '/"sum_sent"/,/"sender"/s/.*"bytes": *\([0-9]*\).*/\1/p' "$DIR/iperf3-stream-$i.json" 2>/dev/null | head -1)
+        case "$b" in '' | *[!0-9]*) b=0 ;; esac
+      fi
       total_bytes=$((total_bytes + b))
     done
     tb_n=0
