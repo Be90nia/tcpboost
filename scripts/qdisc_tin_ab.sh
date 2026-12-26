@@ -344,13 +344,7 @@ run_batch "gate_pre" "-" >/dev/null # 预热批 (校准后首批虚高, 不入 g
 run_leg fq clean "$GATE_LEG_SEC" "fq_gate"
 mv "$DATA/batch_times.txt" "$DATA/batch_times_gate.txt" 2>/dev/null
 
-echo "=== 4. H0 gate 判决 ==="
-gate_eval
-grep -q '^GATE_VERDICT: GATE_PARKED' "$OUT/summary.txt" \
-  && { echo "GATE=PARKED (prereg §4.1: 不跑 tin 正式轮, 停)"; echo "HARNESS_DONE out=$OUT"; exit 0; } \
-  || echo "GATE=CONTINUE (病灶实锤)"
-
-echo "=== 5. cake3 smoke (${SMOKE_SEC}s, tin 计数验证打标) ==="
+echo "=== 4. cake3 smoke (${SMOKE_SEC}s, tin 计数验证打标; 与 gate 判决无关, 打标生效是中性识别判据) ==="
 qdisc_reset
 read -r -a qargs <<< "$(qdisc_args_for cake3)"
 tc qdisc add dev v_c root netem delay ${RTT_HALF_MS}ms limit 10000 || fail "smoke netem v_c"
@@ -373,15 +367,19 @@ l_pkts=${l_pkts:-0}
 be_pkts=${be_pkts:-0}
 echo "SMOKE tin counts: $l_pkts Latency / $be_pkts Best"
 if [ "${l_pkts:-0}" -ge 10 ] && [ "${be_pkts:-0}" -ge 100 ]; then
-  echo "TIN_CHECK: OK (控制包进 Latency tin=$l_pkts, 数据包进 BE tin=$be_pkts)"
+  echo "TIN_CHECK: OK (控制包进 Latency tin=$l_pkts, 数据包进 BE tin=$be_pkts)" | tee -a "$OUT/summary.txt"
 else
-  echo "TIN_CHECK: FAIL (Latency=$l_pkts <10 或 BE=$be_pkts <100, 打标未生效, 中性识别 per §3)"
+  echo "TIN_CHECK: FAIL (Latency=$l_pkts <10 或 BE=$be_pkts <100, 打标未生效, 中性识别 per §3)" | tee -a "$OUT/summary.txt"
   tail -40 "$LOGS/tc_smoke.txt" >> "$OUT/summary.txt" 2>/dev/null
   exit 4
 fi
+echo "=== 5. H0 gate 判决 ==="
+gate_eval
+grep -q '^GATE_VERDICT: GATE_PARKED' "$OUT/summary.txt" \
+  && echo "GATE=PARKED (prereg §4.1: 不跑 tin 正式轮, 方向停)" \
+  || echo "GATE=CONTINUE (病灶实锤, 进正式轮)"
 {
   echo "SMOKE ctl: $(grep -c '^REQ' "$LOGS/ctl_smoke.log" 2>/dev/null) reqs"
-  cat "$LOGS/tc_smoke.txt" >> "$OUT/summary_smoke_tc.txt" 2>/dev/null
 } >> "$OUT/summary.txt"
 echo "HARNESS_DONE out=$OUT"
 exit 0
