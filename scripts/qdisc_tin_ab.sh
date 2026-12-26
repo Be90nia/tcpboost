@@ -48,9 +48,7 @@ fail() { echo "FATAL: $*"; exit 3; }
 
 # RTT 相关钉死阈值 (prereg §3): PARKED p50<=1.5xRTT=225ms, p95<=2xRTT+50=350ms;
 # 挤压签名操作化: 批窗口内 median>225 或 p95>350 或任一批次起始 15s 窗 median>2xRTT=300ms
-P50_GATE_MS=225
-P95_GATE_MS=350
-SPIKE_WIN_MS=300
+# (具体倍数硬编码在 gate_eval 的 python 内, 由 RTT_HALF_MS 推导)
 
 qdisc_reset() {
   ip netns exec ns_srv tc qdisc del dev ve_s root 2>/dev/null
@@ -131,6 +129,8 @@ run_control() { # $1=duration  $2=logfile
 run_leg() { # $1=ARM  $2=LEG(loss|clean)  $3=LEGSEC  $4=TAG
   local ARM=$1 LEG=$2 LEGSEC=$3 TAG=$4
   local PID_PING PID_SS PID_TC
+  local -a qargs
+  read -r -a qargs <<< "$(qdisc_args_for "$ARM")"
   local data_netem="delay ${RTT_HALF_MS}ms limit 10000"
   [ "$LEG" = loss ] && data_netem="delay ${RTT_HALF_MS}ms loss ${LOSS_PCT}% limit 10000"
   echo "--- leg $TAG start $(date +%s) ---"
@@ -142,7 +142,7 @@ run_leg() { # $1=ARM  $2=LEG(loss|clean)  $3=LEGSEC  $4=TAG
   # 瓶颈在 ve_s (ns_srv 数据出口): tbf 优先, 拒绝子 graft 时回落 htb (队列真落在被测 qdisc)
   local graft=tbf
   if ip netns exec ns_srv tc qdisc add dev ve_s root handle 1: tbf rate "${SHAPE}Mbit" burst 256kb latency 1000ms 2>/dev/null \
-     && ip netns exec ns_srv tc qdisc add dev ve_s parent 1:1 handle 10: $(qdisc_args_for "$ARM") 2>/dev/null; then
+     && ip netns exec ns_srv tc qdisc add dev ve_s parent 1:1 handle 10: "${qargs[@]}" 2>/dev/null; then
     :
   else
     qdisc_reset
@@ -150,7 +150,7 @@ run_leg() { # $1=ARM  $2=LEG(loss|clean)  $3=LEGSEC  $4=TAG
     tc qdisc add dev v_s root netem delay ${RTT_HALF_MS}ms limit 10000 || fail "v_s netem 重建失败 $TAG"
     ip netns exec ns_srv tc qdisc add dev ve_s root handle 1: htb default 1 || fail "htb root $TAG"
     ip netns exec ns_srv tc qdisc add dev ve_s parent 1: classid 1:1 htb rate "${SHAPE}Mbit" burst 1mb || fail "htb class $TAG"
-    ip netns exec ns_srv tc qdisc add dev ve_s parent 1:1 handle 10: $(qdisc_args_for "$ARM") || fail "被测 qdisc $ARM $TAG"
+    ip netns exec ns_srv tc qdisc add dev ve_s parent 1:1 handle 10: "${qargs[@]}" || fail "被测 qdisc $ARM $TAG"
     graft=htb
   fi
   # 连通性 fail-fast: ICMP + 2s TCP 预检 (SYN 黑洞教训: 诊断后即停, 不烧腿)
@@ -352,10 +352,11 @@ grep -q '^GATE_VERDICT: GATE_PARKED' "$OUT/summary.txt" \
 
 echo "=== 5. cake3 smoke (${SMOKE_SEC}s, tin 计数验证打标) ==="
 qdisc_reset
+read -r -a qargs <<< "$(qdisc_args_for cake3)"
 tc qdisc add dev v_c root netem delay ${RTT_HALF_MS}ms limit 10000 || fail "smoke netem v_c"
 tc qdisc add dev v_s root netem delay ${RTT_HALF_MS}ms limit 10000 || fail "smoke netem v_s"
 ip netns exec ns_srv tc qdisc add dev ve_s root handle 1: tbf rate "${SHAPE}Mbit" burst 256kb latency 1000ms \
-  && ip netns exec ns_srv tc qdisc add dev ve_s parent 1:1 handle 10: $(qdisc_args_for cake3) \
+  && ip netns exec ns_srv tc qdisc add dev ve_s parent 1:1 handle 10: "${qargs[@]}" \
   || { dump_diag; fail "smoke cake3 建立失败"; }
 ip netns exec ns_srv tc -s qdisc show dev ve_s > "$LOGS/tc_smoke_before.txt" 2>&1
 run_batch "smoke" "$DATA/smoke.csv" >/dev/null
