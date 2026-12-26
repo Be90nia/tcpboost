@@ -302,8 +302,8 @@ for i in 0 1 2 3 4 5 6 7; do
 done
 sleep 1
 
-# 控制流 echo 服务端 (fork 并发化, 常驻 ns_srv; socket-reserve 正式轮遗留修复)
-"$REPO/scripts/control_client" --server --port "$CTL_PORT" >"$LOGS/ctl-server.log" 2>&1 &
+# 控制流 echo 服务端 (fork 并发化, 常驻 ns_srv:10.0.1.1 — 宿主命名空间起它 ns_cli 路由不到, R1 实证)
+ip netns exec ns_srv "$REPO/scripts/control_client" --server --port "$CTL_PORT" >"$LOGS/ctl-server.log" 2>&1 &
 CTL_SRV_PID=$!
 sleep 0.5
 ip netns exec ns_srv ss -ltn | grep -q ":$CTL_PORT " || { dump_diag; fail "控制流服务端未监听 :$CTL_PORT"; }
