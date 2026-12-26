@@ -302,8 +302,9 @@ for i in 0 1 2 3 4 5 6 7; do
 done
 sleep 1
 
-# 控制流 echo 服务端 (fork 并发化, 常驻 ns_srv:10.0.1.1 — 宿主命名空间起它 ns_cli 路由不到, R1 实证)
-ip netns exec ns_srv "$REPO/scripts/control_client" --server --port "$CTL_PORT" >"$LOGS/ctl-server.log" 2>&1 &
+# 控制流 echo 服务端 (fork 并发化, 常驻 ns_srv:10.0.1.1 — 宿主命名空间起它 ns_cli 路由不到, R1 实证)。
+# 服务端也打 CS6: cake 在 ve_s egress, 只有响应方向过它 — 请求走 ingress, 客户端打标 cake 看不见 (R3 实证)
+ip netns exec ns_srv "$REPO/scripts/control_client" --server --tos --port "$CTL_PORT" >"$LOGS/ctl-server.log" 2>&1 &
 CTL_SRV_PID=$!
 sleep 0.5
 ip netns exec ns_srv ss -ltn | grep -q ":$CTL_PORT " || { dump_diag; fail "控制流服务端未监听 :$CTL_PORT"; }
@@ -361,11 +362,27 @@ wait "$CTL_SMOKE_PID" 2>/dev/null
 ip netns exec ns_srv tc -s qdisc show dev ve_s > "$LOGS/tc_smoke.txt" 2>&1
 qdisc_reset
 
-l_pkts=$(awk '/Latency/ && /pkt/ {for (i = 1; i < NF; i++) if ($i == "pkt") {print $(i - 1); exit}}' "$LOGS/tc_smoke.txt")
-be_pkts=$(awk '/Best/ && /pkt/ {for (i = 1; i < NF; i++) if ($i == "pkt") {print $(i - 1); exit}}' "$LOGS/tc_smoke.txt")
+# tc cake 输出是列式表: 头行 "Bulk Best Effort Voice" + 数据行 "pkts 0 N 0" (第三 tin tc 标 Voice, 即 prereg 的 Latency tin)
+read -r l_pkts be_pkts bulk_pkts <<EOF
+$(python3 - "$LOGS/tc_smoke.txt" <<'PYEOF'
+import sys
+lines = open(sys.argv[1], errors='ignore').read().splitlines()
+bulk = be = voice = 0
+hdr = next((i for i, ln in enumerate(lines) if 'Bulk' in ln and 'Voice' in ln), None)
+if hdr is not None:
+    for ln in lines[hdr + 1:]:
+        t = ln.split()
+        if t and t[0] == 'pkts' and len(t) >= 4:
+            bulk, be, voice = t[1], t[2], t[3]
+            break
+# 打印顺序对齐外层 read: l_pkts(Voice) be_pkts(Best) bulk_pkts(Bulk)
+print(voice, be, bulk)
+PYEOF
+)
+EOF
 l_pkts=${l_pkts:-0}
 be_pkts=${be_pkts:-0}
-echo "SMOKE tin counts: $l_pkts Latency / $be_pkts Best"
+echo "SMOKE tin counts: Latency(Voice列)=$l_pkts / Best=$be_pkts / Bulk=$bulk_pkts"
 if [ "${l_pkts:-0}" -ge 10 ] && [ "${be_pkts:-0}" -ge 100 ]; then
   echo "TIN_CHECK: OK (控制包进 Latency tin=$l_pkts, 数据包进 BE tin=$be_pkts)" | tee -a "$OUT/summary.txt"
 else

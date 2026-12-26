@@ -163,7 +163,7 @@ static int run_client(const char *host, int port, int bind_port, int tos, int pr
 	return 0;
 }
 
-static int run_server(int port)
+static int run_server(int port, int tos, int priority)
 {
 	int s = socket(AF_INET, SOCK_STREAM, 0);
 	if (s < 0) {
@@ -172,6 +172,16 @@ static int run_server(int port)
 	}
 	int one = 1;
 	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+	/* 服务端 socket 打标: echo 响应才是过瓶颈 qdisc 的方向 (请求走 ve_s ingress 不经 cake);
+	 * IP_TOS/SO_PRIORITY 在 listen socket 上设置, accept 出的子连接继承 (inet_csk_clone) */
+	if (tos >= 0) {
+		if (setsockopt(s, IPPROTO_IP, IP_TOS, &tos, sizeof tos) < 0)
+			fprintf(stderr, "EVENT tos_fail errno=%d (%s)\n", errno, strerror(errno));
+	}
+	if (priority > 0) {
+		if (setsockopt(s, SOL_SOCKET, SO_PRIORITY, &priority, sizeof priority) < 0)
+			fprintf(stderr, "EVENT priority_fail errno=%d (%s)\n", errno, strerror(errno));
+	}
 	struct sockaddr_in a;
 	memset(&a, 0, sizeof a);
 	a.sin_family = AF_INET;
@@ -259,8 +269,10 @@ int main(int argc, char **argv)
 			return 2;
 		}
 	}
-	if (server)
-		return run_server(port);
+	if (server) {
+		printf("MARK server tos=0x%02x priority=%d\n", tos < 0 ? 0 : tos, priority);
+		return run_server(port, tos, priority);
+	}
 	if (bind_port == 0)
 		bind_port = port + 1;
 	printf("MARK tos=0x%02x priority=%d\n", tos < 0 ? 0 : tos, priority);
