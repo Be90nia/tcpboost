@@ -1,0 +1,22 @@
+diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile
+index 43ae3d0ed..de56af649 100644
+--- a/net/ipv4/Makefile
++++ b/net/ipv4/Makefile
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: GPL-2.0
+ #
+ # Makefile for the Linux TCP/IP (INET) layer.
++obj-$(CONFIG_TCP_CONG_BBRPLUS) += tcp_bbrplus.o
++obj-$(CONFIG_TCP_CONG_BRUTAL) += tcp_brutal.o
+ #
+ 
+ obj-y     := route.o inetpeer.o protocol.o \
+@@ -46,6 +48,8 @@ obj-$(CONFIG_INET_UDP_DIAG) += udp_diag.o
+ obj-$(CONFIG_INET_RAW_DIAG) += raw_diag.o
+ obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o
+ obj-$(CONFIG_TCP_CONG_BBR1) += tcp_bbr1.o
++obj-$(CONFIG_TCP_CONG_BBRPLUS) += tcp_bbrplus.o
++obj-$(CONFIG_TCP_CONG_BRUTAL) += tcp_brutal.o
+ obj-$(CONFIG_TCP_CONG_ROCCET) += tcp_roccet.o
+ obj-$(CONFIG_TCP_CONG_BIC) += tcp_bic.o
+ obj-$(CONFIG_TCP_CONG_CDG) += tcp_cdg.o
