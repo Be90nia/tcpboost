@@ -826,6 +826,8 @@ jobs:
           if-no-files-found: warn
 
   create-release:
+    # 非 main ref (支线实验 dispatch) 一律不发布, 防覆盖生产 release tag
+    if: ${{ github.ref_name == 'main' }}
     needs: [check-version, build-kernel, qemu-test, soak-test]
     runs-on: ubuntu-24.04
     permissions:
