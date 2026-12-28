@@ -190,10 +190,10 @@ run_leg() { # $1=ARM  $2=LEG(loss|clean)  $3=LEGSEC  $4=TAG
 }
 
 gate_eval() { # GATE-T 病灶 gate (v2 修正令: p95<=250 p99<=400 挤压零; 阈值钉死): ctl log + batch 窗口 + CSV 满载 -> GATE_VERDICT
-  python3 - "$LOGS/ctl_fq_gate.log" "$DATA/batch_times_gate.txt" "$OUT/summary.txt" "$RTT_HALF_MS" "$SHAPE" <<'PYEOF'
+  python3 - "$LOGS/ctl_fq_gate.log" "$DATA/batch_times_gate.txt" "$OUT/summary.txt" "$RTT_HALF_MS" "$SHAPE" "$DATA" <<'PYEOF'
 import os, sys, re
 
-ctl, btf, outp, rtt_half, shape = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), float(sys.argv[5])
+ctl, btf, outp, rtt_half, shape, data_dir = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), float(sys.argv[5]), sys.argv[6]
 rtt = rtt_half * 2  # 150ms
 spikems = 2.0 * rtt  # 300
 
@@ -243,7 +243,7 @@ lines = [
 ]
 # 数据流满载检查: 批 total 中位数 vs 瓶颈 SHAPE ±10% (单种子探针的满载成立判据)
 tot_rows = []
-csvp = os.path.join(os.path.dirname(ctl), 'fq_gate.csv')
+csvp = os.path.join(data_dir, 'fq_gate.csv')
 if os.path.exists(csvp):
     bt = {}
     for ln in open(csvp, errors='ignore'):
