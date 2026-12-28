@@ -154,8 +154,9 @@ jobs:
             /var/log/tcpboost-soak/nstat_*.txt 2>/dev/null || true
           echo '--- control smoke ss (tail) ---'
           tail -5 /var/log/tcpboost-soak/ctl_smoke_ss.txt 2>/dev/null || true
-          test -f /var/log/tcpboost-soak/summary.txt
-          grep -Eq '^(VERDICT_PROBE: PASS|VERDICT_FORMAL: PASS|GATE_R_VERDICT: )' /var/log/tcpboost-soak/summary.txt
+          test -f /var/log/tcpboost-soak/summary.txt -o -f /var/log/tcpboost-soak/summary_gate_r.txt
+          grep -Eq '^(VERDICT_PROBE: PASS|VERDICT_FORMAL: PASS|GATE_R_VERDICT: )' \
+            /var/log/tcpboost-soak/summary.txt /var/log/tcpboost-soak/summary_gate_r.txt
 
       - name: Upload probe artifacts
         if: always() && inputs.mode == 'socket-reserve-ab'
