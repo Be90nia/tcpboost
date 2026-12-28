@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       kernel_series:
-        description: '内核系列 (6.12 / 6.18 / 7.0 / 7.1 / 7.2 / 7.3)'
+        description: '内核系列 (6.12 / 6.18 / 7.0 / 7.1 / 7.2 / 7.3 / 7.4)'
         required: false
         default: '6.12'
         type: choice
@@ -15,6 +15,7 @@ on:
           - '7.1'
           - '7.2'
           - '7.3'
+          - '7.4'
       kernel_version:
         description: '指定版本号 (留空=自动获取系列最新版, 如 6.12.94)'
         required: false

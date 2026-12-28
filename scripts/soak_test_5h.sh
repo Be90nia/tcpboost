@@ -24,11 +24,17 @@ STREAM_ROTATE_SEC="${STREAM_ROTATE_SEC:-300}"  # 每条流 5min 重连一次
 LOG_ROOT="${LOG_ROOT:-/var/log/tcpboost-soak}"
 CC="${CC:-bbrplusv3}"
 IPERF_PORT="${IPERF_PORT:-5201}"
+# C2' GATE-B 形态: 每流 iperf3 -b 限速 Mbit (空=贪心); 先贪心热身再限速 —
+# 全程 app-limited 的流困在 STARTUP (full_bw 判定跳过 app-limited 样本),
+# C2 触发路径 (PROBE_BW cycle phase) 根本不执行, 必须先让 max_bw 定标
+APP_LIM_MBIT="${APP_LIM_MBIT:-}"
+GREEDY_WARMUP_SEC="${GREEDY_WARMUP_SEC:-60}"
 
 ts="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT="$LOG_ROOT/$ts"
 mkdir -p "$OUT/streams"
 echo "[$(date -Iseconds)] 长跑套件启动: duration=$DURATION iface=$IFACE streams=$NSTREAMS loss=$LOSS delay=${DELAY_MS}ms cc=$CC"
+[ -n "$APP_LIM_MBIT" ] && echo "[$(date -Iseconds)] app-limited 形态: 每流 -b ${APP_LIM_MBIT}M (贪心热身 ${GREEDY_WARMUP_SEC}s)"
 echo "[$(date -Iseconds)] 输出: $OUT"
 
 # ============ 前置检查 ============
@@ -128,11 +134,20 @@ stream_watcher() {
   local idx=$1
   local log="$OUT/streams/stream-$idx.jsonl"
   local t0
+  local -a lim_args=()
+  [ -n "$APP_LIM_MBIT" ] && lim_args=(-b "${APP_LIM_MBIT}M")
+  # app-limited 形态: 先贪心热身 (exit STARTUP + max_bw 定标), 再进限速循环
+  if [ -n "$APP_LIM_MBIT" ]; then
+    iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$GREEDY_WARMUP_SEC" -J 2>/dev/null \
+      | grep -oE '"bits_per_second":[[:space:]]*[0-9.]+' | grep -oE '[0-9.]+$' \
+      >> "$log" || true
+    echo "0" >> "$log"
+  fi
   while true; do
     t0=$(date +%s)
     # iperf3 -J 输出是 tab 缩进 JSON ('\t"bits_per_second":\t<val>,'), ': *' 不匹配 tab;
     # [0-9.]+ 兼容浮点值
-    iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$STREAM_ROTATE_SEC" -J 2>/dev/null \
+    iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$STREAM_ROTATE_SEC" "${lim_args[@]}" -J 2>/dev/null \
       | grep -oE '"bits_per_second":[[:space:]]*[0-9.]+' | grep -oE '[0-9.]+$' \
       >> "$log" || true
     # 流轮转空档标记
@@ -154,6 +169,7 @@ echo "epoch,wall,total_mbps,min_mbps,p50_mbps,max_mbps,active_streams,tcp_estab,
 SAMPLES="$OUT/samples.jsonl"
 echo '{"epoch":0}' > "$SAMPLES"
 echo '{"epoch":0}' > "$OUT/memory.jsonl"
+SS_LOG="$OUT/ss_samples.log"
 
 # 把秒数转 epoch + 总时长终止点
 DURATION_SEC=$(echo "$DURATION" | awk '{
@@ -184,6 +200,17 @@ sample_streams() {
     function max(a,  i,m) { m=a[1]; for (i=2;i<=length(a);i++) if (a[i]>m) m=a[i]; return m }
     function sum(a,  i,s) { for (i=1;i<=length(a);i++) s+=a[i]; return s }
   ' 2>/dev/null
+}
+
+# C2' GATE-B 观测: 客户端侧 socket 的 cwnd/pacing 原始序列 (每采样 tick 一份,
+# epoch 分隔); CRUISE→UP 阶跃频次离线统计 (cwnd 环比 ≥+20% 计一次阶跃)
+ss_snapshot() {
+  local filt="" p
+  for p in "${STREAM_PORTS[@]:-}"; do filt+="dport = :$p or "; done
+  [ -z "$filt" ] && return 0
+  filt="( ${filt%or } )"
+  echo "=== epoch=$(date +%s) ===" >> "$SS_LOG"
+  ss -tin state established "$filt" >> "$SS_LOG" 2>/dev/null
 }
 
 # 全局 TCP sockstat: "estab tw inuse orphan alloc" 五个数值, 供 CSV/samples.jsonl 落盘
@@ -252,6 +279,7 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
 
   # 流数据: 活跃数/总bps/最小/最大/平均 (Mbps)
   read -r active minbps maxbps sumbps p50bps <<<"$(sample_streams)"
+  ss_snapshot
   total_mbps=$(echo "scale=2; ${sumbps:-0} / 1000000" | bc 2>/dev/null || echo 0)
   min_mbps=$(echo "scale=2; ${minbps:-0} / 1000000" | bc 2>/dev/null || echo 0)
   max_mbps=$(echo "scale=2; ${maxbps:-0} / 1000000" | bc 2>/dev/null || echo 0)

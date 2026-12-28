@@ -542,12 +542,28 @@ echo "[7c-bis/9] 已注入 A4: PROBE_RTT 期间冻结 lower bound 更新"
 # ============================================
 # 7c-bis3. C2: 未恢复早重探测 (跌后平台加速回归, 仅 CRUISE 相位触发)
 # range 限定在 check_time_to_probe_bw 函数体内, 锚 = 函数内唯一的 u32 n;
+# v2 门 (2026-12-28): 代理流量天然 app-limited, bw_latest 被应用拉低后裸门
+#   每周期误触发 refill→UP (VPS 实测 total -7.4%/min -37.9%); 门 = 上一有效
+#   bw 样本的 is_app_limited (Neal Cardwell 否决 inflight-deficit 提案同款理由)
 # ============================================
+# struct bbr 加 c2_app_lim_prev (锚 = unused_4 行, A5-1 同款注入位)
+sed -i '/u8[[:space:]]*unused_4;/i\
+u8\tc2_app_lim_prev;\t/* tcpboost-c2: is_app_limited of last valid bw sample */' "$BBRPLUSV3_SRC"
+
+# 缓存点: bbr_update_latest_delivery_signals 函数体尾 — bw_latest 全路径
+# (原生 max_t / kalman 覆写) 都经由 bbr_main 对它的调用; 无效样本早退不缓存;
+# 该调用先于 bbr_run_fast_path, app-limited 快路径也先过缓存点 (rs 全路径可用)
+sed -i '/^static void bbr_update_latest_delivery_signals(/,/^}/ {
+  /^}$/i\
+\t/* tcpboost-c2: cache app-limited flag of this valid bw sample (v2 gate) */\
+\tbbr->c2_app_lim_prev = rs->is_app_limited ? 1 : 0;
+}' "$BBRPLUSV3_SRC"
+
 sed -i '/bbr_check_time_to_probe_bw(struct sock/,/^}/ {
   /^\tu32 n;$/a\
-  /* tcpboost-c2: cruise far below max_bw -> reprobe now (0=off) */\
+  /* tcpboost-c2: cruise far below max_bw -> reprobe now (0=off, gated since v2) */\
   if (READ_ONCE(bbrplusv3_c2_early_probe)) {\
-    if ((u64)bbr->bw_latest * 2 < (u64)bbr_max_bw(sk)) {\
+    if ((u64)bbr->bw_latest * 2 < (u64)bbr_max_bw(sk) && !bbr->c2_app_lim_prev) {\
       bbr_start_bw_probe_refill(sk, 0);\
       return true;\
     }\
@@ -563,14 +579,31 @@ grep -q 'tcpboost-c2' "$BBRPLUSV3_SRC" || {
   echo "FATAL: c2 static declaration count != 1"
   exit 1
 }
+# v2 门守卫: c2_app_lim_prev struct 字段声明恰 1 处
+[ "$(grep -c 'u8[[:space:]]*c2_app_lim_prev;' "$BBRPLUSV3_SRC")" = "1" ] || {
+  echo "FATAL: c2_app_lim_prev declaration count != 1"
+  exit 1
+}
 # 位置守卫: c2 触发必须在 check_time_to_probe_bw 函数体内 (非文件级误插)
 sed -n '/bbr_check_time_to_probe_bw(struct sock/,/^}/p' "$BBRPLUSV3_SRC" | \
   grep -q 'tcpboost-c2' || {
   echo "FATAL: c2 early-probe injected at wrong position"
   exit 1
 }
+# v2 门位置守卫: 缓存点必须在 bbr_update_latest_delivery_signals 函数体内
+sed -n '/^static void bbr_update_latest_delivery_signals(/,/^}/p' "$BBRPLUSV3_SRC" | \
+  grep -q 'c2_app_lim_prev' || {
+  echo "FATAL: c2 app-lim cache injected at wrong position"
+  exit 1
+}
+# v2 门接线守卫: 触发条件必须含 !bbr->c2_app_lim_prev
+sed -n '/bbr_check_time_to_probe_bw(struct sock/,/^}/p' "$BBRPLUSV3_SRC" | \
+  grep -q '!bbr->c2_app_lim_prev' || {
+  echo "FATAL: c2 v2 gate missing in trigger condition"
+  exit 1
+}
 
-echo "[7c-bis3/9] 已注入 C2: 未恢复早重探测 (默认 off)"
+echo "[7c-bis3/9] 已注入 C2: 未恢复早重探测 + app-limited v2 门 (默认 off)"
 
 # ============================================
 # 7c-ter. tcpboost-A5: STARTUP loss 退出禁用 + startup_max_ms 兜底
