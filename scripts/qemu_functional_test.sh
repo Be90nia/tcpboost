@@ -131,13 +131,19 @@ pkill -f 'iperf3.*-p 520[12]' 2>/dev/null
 
 echo "=== 8. unstick A/B (早窗期 rcv_ssthresh 对比) ==="
 measure_rsa() {
-  # 起 server, 客户端 0.4s 取 ss -tin rcv_ssthresh
+  # TCG 抖动下单点 0.4s 采样掷硬币 (on 腿偶尔停 65536 底 → 假 HARD-FAIL);
+  # 采 3 次取 max, 3 次都低才算真回归 (bisect 轮实证修法)
   iperf3 -s -D -p "$1" >/dev/null 2>&1
   sleep 0.3
-  ( iperf3 -c 127.0.0.1 -p "$1" -t 1 >/dev/null 2>&1 ) &
-  sleep 0.4
-  ss -tin "sport = :$1" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i ~ /^rcv_ssthresh:/) {sub(/^rcv_ssthresh:/,"",$i); print $i; exit}}'
+  ( iperf3 -c 127.0.0.1 -p "$1" -t 3 >/dev/null 2>&1 ) &
+  local best=0 v i
+  for i in 1 2 3; do
+    sleep 0.4
+    v=$(ss -tin "sport = :$1" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i ~ /^rcv_ssthresh:/) {sub(/^rcv_ssthresh:/,"",$i); print $i; exit}}')
+    if [ -n "$v" ] && [ "$v" -gt "$best" ]; then best=$v; fi
+  done
   pkill -f "iperf3.*-p $1" 2>/dev/null
+  if [ "$best" -gt 0 ]; then echo "$best"; fi
 }
 sysctl -w net.ipv4.tcp_rcv_ssthresh_unstick=0 >/dev/null 2>&1
 RSA0=$(measure_rsa 5203)
