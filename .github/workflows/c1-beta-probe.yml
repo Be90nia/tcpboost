@@ -32,6 +32,10 @@ on:
         description: 'tin cake3 smoke 秒数'
         required: false
         default: '60'
+      shape_req:
+        description: 'tin 瓶颈 tbf 限速 (v2 修正令: 120Mbit, 8 流 133Mbps 需求 = 1.11x 容量真满载)'
+        required: false
+        default: '120Mbit'
       soak_loss:
         description: 'netem 丢包率'
         required: false
@@ -104,7 +108,7 @@ jobs:
             --rwdir /var/log/tcpboost-soak \
             --run "/boot/vmlinuz-$KVER" -- /bin/bash -c \
             "REPO='$GITHUB_WORKSPACE' MODE='probe' LEG_SEC='${{ inputs.soak_duration }}' \
-             SMOKE_SEC='${{ inputs.smoke_sec }}' SHAPE_REQ='200Mbit' \
+             SMOKE_SEC='${{ inputs.smoke_sec }}' SHAPE_REQ='${{ inputs.shape_req }}' \
              LOSS_PCT='${{ inputs.soak_loss }}' RTT_HALF_MS='${{ inputs.soak_delay_ms }}' \
              OUT=/var/log/tcpboost-soak/qdisc_tin \
              /bin/bash $GITHUB_WORKSPACE/scripts/qdisc_tin_ab.sh"
