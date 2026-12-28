@@ -189,20 +189,13 @@ run_leg() { # $1=ARM  $2=LEG(loss|clean)  $3=LEGSEC  $4=TAG
   echo "--- leg $TAG done batches=$((nrows - 1)) ctl_samples=$ctl_ok graft=$graft ---"
 }
 
-tin_counts() { # 从 tc -s qdisc show 输出抓各 tin 转发 pkt 数 (蛋糕 tin 行: "<名> <N> pkt")
-  local f=$1
-  for tin in Bulk "Best" Latency; do
-    awk -v t="$tin" '$0 ~ t && /pkt/ {for (i = 1; i < NF; i++) if ($i == "pkt") {print t": "$(i - 1); exit}}' "$f" 2>/dev/null
-  done
-}
-
-gate_eval() { # H0 病灶 gate (§3, 阈值钉死): ctl log + batch_times -> GATE_VERDICT
-  python3 - "$LOGS/ctl_fq_gate.log" "$DATA/batch_times_gate.txt" "$OUT/summary.txt" "$RTT_HALF_MS" <<'PYEOF'
+gate_eval() { # GATE-T 病灶 gate (v2 修正令: p95<=250 p99<=400 挤压零; 阈值钉死): ctl log + batch 窗口 + CSV 满载 -> GATE_VERDICT
+  python3 - "$LOGS/ctl_fq_gate.log" "$DATA/batch_times_gate.txt" "$OUT/summary.txt" "$RTT_HALF_MS" "$SHAPE" <<'PYEOF'
 import os, sys, re
 
-ctl, btf, outp, rtt_half = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
+ctl, btf, outp, rtt_half, shape = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), float(sys.argv[5])
 rtt = rtt_half * 2  # 150ms
-p50g, p95g, spikems = 1.5 * rtt, 2.0 * rtt + 50, 2.0 * rtt  # 225 / 350 / 300
+spikems = 2.0 * rtt  # 300
 
 reqs = []
 if os.path.exists(ctl):
@@ -224,13 +217,13 @@ def pct(v, q):
     return s[min(len(s) - 1, int(len(s) * q))]
 
 delays = [d for _, d in reqs]
-p50, p95 = pct(delays, .50), pct(delays, .95)
+p50, p95, p99 = pct(delays, .50), pct(delays, .95), pct(delays, .99)
 
 def in_win(t, a, b):
     return a <= t < b
 
 inb = [d for t, d in reqs if any(in_win(t, a, b) for a, b in batches)]
-ib_p50, ib_p95 = pct(inb, .50), pct(inb, .95)
+ib_p50, ib_p95, ib_p99 = pct(inb, .50), pct(inb, .95), pct(inb, .99)
 # 批起始挤压: 每批前 15s 窗口内控制请求 median > 2xRTT
 spikes = 0
 for a, _ in batches:
@@ -238,18 +231,41 @@ for a, _ in batches:
     if w and pct(w, .50) > spikems:
         spikes += 1
 
-squeeze = (len(inb) > 0 and (ib_p50 > p50g or ib_p95 > p95g)) or spikes > 0
-parked = len(delays) >= 60 and p50 <= p50g and p95 <= p95g and not squeeze
+# v2 GATE-T (修正令钉死): p95<=250 且 p99<=400 且挤压签名零 (RR 等待伤尾, 用 p95/p99 不用 p50)
+p95g, p99g = 250.0, 400.0
+squeeze = (len(inb) > 0 and (ib_p95 > p95g or ib_p99 > p99g)) or spikes > 0
+parked = len(delays) >= 60 and p95 <= p95g and p99 <= p99g and not squeeze
 
 lines = [
-    f'GATE p50={p50:.0f}ms (gate<={p50g:.0f}) p95={p95:.0f}ms (gate<={p95g:.0f}) samples={len(delays)}',
-    f'GATE in-batch p50={ib_p50:.0f}ms p95={ib_p95:.0f}ms (in-batch n={len(inb)})',
+    f'GATE p50={p50:.0f}ms p95={p95:.0f}ms (gate<={p95g:.0f}) p99={p99:.0f}ms (gate<={p99g:.0f}) samples={len(delays)}',
+    f'GATE in-batch p95={ib_p95:.0f}ms p99={ib_p99:.0f}ms (in-batch n={len(inb)})',
     f'GATE batch_start_spikes={spikes} (win median>{spikems:.0f}ms 签名)',
 ]
-if parked:
-    lines.append('GATE_VERDICT: GATE_PARKED (fq+EDT 已保护控制流, 病灶不存在, 方向 PARKED, 不跑 tin 正式轮)')
+# 数据流满载检查: 批 total 中位数 vs 瓶颈 SHAPE ±10% (单种子探针的满载成立判据)
+tot_rows = []
+csvp = os.path.join(os.path.dirname(ctl), 'fq_gate.csv')
+if os.path.exists(csvp):
+    bt = {}
+    for ln in open(csvp, errors='ignore'):
+        parts = ln.strip().split(',')
+        if len(parts) == 5 and parts[0] != 'batch':
+            try:
+                bt.setdefault(parts[0], 0.0)
+                bt[parts[0]] += float(parts[3])
+            except ValueError:
+                pass
+    tot_rows = sorted(bt.values())
+tot_med = pct(tot_rows, .50)
+if tot_med == tot_med and tot_med > 0:
+    lo, hi = shape * 0.9, shape * 1.1
+    sat = 'OK' if lo <= tot_med <= hi else 'UNDER'
+    lines.append(f'LOAD batch_total_median={tot_med:.1f}Mbps (瓶颈 {shape}Mbit ±10% = {lo:.0f}-{hi:.0f}) -> 满载 {sat}')
 else:
-    lines.append('GATE_VERDICT: GATE_CONTINUE (病灶实锤, 进 H1-H3 判据)')
+    lines.append('LOAD batch_total_median=nan (无 CSV 数据, 满载未证)')
+if parked:
+    lines.append('GATE_VERDICT: GATE_PARKED (fq+EDT 已保护控制流尾延迟, 病灶不存在, 方向 PARKED 终审)')
+else:
+    lines.append('GATE_VERDICT: GATE_CONTINUE (尾延迟超标, 进三臂正式对比 fq/cake3/fq_codel)')
 report = '\n'.join(lines)
 print(report)
 with open(outp, 'a') as fh:
@@ -292,10 +308,13 @@ ip netns exec ns_cli ip link set lo up
 ip netns exec ns_srv ip route add default via 10.0.1.254
 ip netns exec ns_cli ip route add default via 10.0.2.254
 
-for d in v_s v_c; do ethtool -K "$d" tso off gso off gro off 2>/dev/null; done
-ip netns exec ns_srv ethtool -K ve_s tso off gso off gro off 2>/dev/null
-ip netns exec ns_cli ethtool -K ve_c tso off gso off gro off 2>/dev/null
-echo "offloads off (1500B 段, AQM 粒度三臂一致)"
+# v2 修正令: GSO/TSO 保持内核默认 ON (打满瓶颈需要大段; yve 关卸载是 AQM 粒度需要, 本实验不要)
+for d in v_s v_c; do
+  tso=$(ethtool -k "$d" 2>/dev/null | awk '/^tcp-segmentation-offload:/{print $2}')
+  gso=$(ethtool -k "$d" 2>/dev/null | awk '/^generic-segmentation-offload:/{print $2}')
+  echo "offloads $d: tso=$tso gso=$gso"
+  [ "$tso" = "on" ] && [ "$gso" = "on" ] || echo "WARN: $d 卸载非 on, 满载剂量可能不足"
+done
 
 for i in 0 1 2 3 4 5 6 7; do
   ip netns exec ns_srv iperf3 -s -p $((5201 + i)) -D >/dev/null 2>&1
