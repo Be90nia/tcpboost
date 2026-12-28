@@ -39,13 +39,22 @@ on:
         description: 'pacing floor bytes/s (探针固定 0)'
         required: false
         default: '0'
-      c2_early_probe:
-        description: 'C2 早重探测 (0=off, 1=on)'
+      c2_mode:
+        description: 'C2 早重探测: 0=off | 1=裸门(需含裸C2的release内核) | gated=v2门(需 kernel_run_id 新内核)'
         required: false
         default: '0'
+      kernel_run_id:
+        description: '分支 build-kernel run id (下载其 kernel-x86_64 artifact; 留空=用 kernel_release)'
+        required: false
+        default: ''
+      app_lim_mbit:
+        description: 'app-limited 形态: 每流 iperf3 -b 限速 Mbit (留空=贪心; C2 GATE-B 用)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: c1-beta-${{ inputs.beta }}-${{ inputs.label }}
@@ -59,6 +68,24 @@ jobs:
       - name: Checkout tcpboost repo
         uses: actions/checkout@v4
 
+      - name: Resolve C2 mode (arm-composition guards)
+        run: |
+          case "${{ inputs.c2_mode }}" in
+            0) echo "C2_EARLY_PROBE=0" >> "$GITHUB_ENV" ;;
+            1) echo "C2_EARLY_PROBE=1" >> "$GITHUB_ENV" ;;
+            gated) echo "C2_EARLY_PROBE=1" >> "$GITHUB_ENV" ;;
+            *) echo "FATAL: c2_mode 只接受 0/1/gated, 得到 '${{ inputs.c2_mode }}'"; exit 1 ;;
+          esac
+          # 臂标签防错配: 门代码只存在于新内核; release 内核上 gated≡裸门, 新内核上 1≡gated
+          if [ "${{ inputs.c2_mode }}" = "gated" ] && [ -z "${{ inputs.kernel_run_id }}" ]; then
+            echo "FATAL: c2_mode=gated 需要 kernel_run_id (release 内核无门代码, 臂标签失真)"
+            exit 1
+          fi
+          if [ "${{ inputs.c2_mode }}" = "1" ] && [ -n "${{ inputs.kernel_run_id }}" ]; then
+            echo "FATAL: c2_mode=1 (裸门) 需要 release 内核 (kernel_run_id 新内核的 1 已含门)"
+            exit 1
+          fi
+
       - name: Install QEMU + virtme-ng + iperf3 + sysstat
         run: |
           sudo apt-get update
@@ -66,12 +93,22 @@ jobs:
           sudo pip3 install --break-system-packages virtme-ng
 
       - name: Download released kernel
+        if: inputs.kernel_run_id == ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p artifact
           gh release download "${{ inputs.kernel_release }}" \
             -p 'linux-image-*.deb' -D artifact
+
+      - name: Download kernel deb from branch build run
+        if: inputs.kernel_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-x86_64
+          path: artifact
+          run-id: ${{ inputs.kernel_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install kernel deb and detect KVER
         run: |
@@ -100,7 +137,8 @@ jobs:
              CC='bbrplusv3' SAMPLE_INTERVAL=30 \
              KALMAN_EN=1 PI_EN=1 \
              BETA='${{ inputs.beta }}' MIN_PACING_RATE='${{ inputs.min_pacing_rate }}' \
-             C2_EARLY_PROBE='${{ inputs.c2_early_probe }}' \
+             C2_EARLY_PROBE='${{ env.C2_EARLY_PROBE }}' \
+             APP_LIM_MBIT='${{ inputs.app_lim_mbit }}' \
              /bin/bash $GITHUB_WORKSPACE/scripts/soak_test_5h.sh"
 
       - name: Upload soak artifacts
