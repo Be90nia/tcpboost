@@ -30,6 +30,14 @@ on:
         description: 'socket-reserve-ab: tcp_mem 注入 (1=正式轮, 0=§7 H3 无注入对照)'
         required: false
         default: '1'
+      sndbuf_m:
+        description: 'socket-reserve-ab: 数据流 sndbuf 锁定 MB (16=v2 剂量真撞池)'
+        required: false
+        default: '16'
+      gate_r:
+        description: 'socket-reserve-ab: 1=A 腿 GATE-R 病灶 gate (v2)'
+        required: false
+        default: '0'
       pages_div:
         description: 'socket-reserve-ab: PAGES_MAX=总页数/N (24=§4 原配方; §9.3 授权压低如 48)'
         required: false
@@ -132,6 +140,7 @@ jobs:
             "REPO='$GITHUB_WORKSPACE' LEG='${{ inputs.leg }}' SEED='${{ inputs.seed }}' \
              NSTREAMS='${{ inputs.soak_streams }}' LOSS='${{ inputs.soak_loss }}' DELAY_MS='${{ inputs.soak_delay_ms }}' \
              SOAK_DURATION='${{ inputs.soak_duration }}' INJECT='${{ inputs.inject }}' PAGES_DIV='${{ inputs.pages_div }}' \
+             DSNDBUF_M='${{ inputs.sndbuf_m }}' GATE_R='${{ inputs.gate_r }}' \
              LOG_DIR=/var/log/tcpboost-soak \
              /bin/bash $GITHUB_WORKSPACE/scripts/socket_reserve_ab.sh"
 
@@ -146,7 +155,7 @@ jobs:
           echo '--- control smoke ss (tail) ---'
           tail -5 /var/log/tcpboost-soak/ctl_smoke_ss.txt 2>/dev/null || true
           test -f /var/log/tcpboost-soak/summary.txt
-          grep -Eq '^(VERDICT_PROBE|VERDICT_FORMAL|VERDICT_H3): PASS' /var/log/tcpboost-soak/summary.txt
+          grep -Eq '^(VERDICT_PROBE: PASS|VERDICT_FORMAL: PASS|GATE_R_VERDICT: )' /var/log/tcpboost-soak/summary.txt
 
       - name: Upload probe artifacts
         if: always() && inputs.mode == 'socket-reserve-ab'

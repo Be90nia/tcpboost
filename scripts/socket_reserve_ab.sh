@@ -20,6 +20,8 @@ CTL_PORT=7600
 CLI_PORT_A=7601
 CLI_PORT_B=7602
 INJECT="${INJECT:-1}" # 1=正式轮注入 (prereg §6.2); 0=无注入对照 (§7 H3 副作用回归)
+DSNDBUF_M="${DSNDBUF_M:-}" # 数据流 sndbuf 锁定 (MB): 空=autotune; v2 剂量=16 (8x16MB 真撞池, IP 修正令)
+GATE_R="${GATE_R:-0}"      # 1=LEG=A 跑 GATE-R 病灶 gate (控制退化任一: aborts/请求失败/p95>=5s)
 EXPECT_TB=2097152     # SO_SNDBUF 内核记录 2x (prereg §9.2): 2 x 1MB; 判定 ±2KB
 
 OUT="$LOG_DIR"
@@ -174,7 +176,7 @@ if [ "$LEG" = formal ]; then
     for i in $(seq 1 "$NSTREAMS"); do
       p=$((IPERF_PORT + i))
       # stderr 分流: 混进 json 的 iperf_errexit 尾行会让 jq 解析失败 -> total=0 (正式轮 R1/R2 死因)
-      iperf3 -c 127.0.0.1 -p "$p" -t "$((LEG_A_SEC + 5))" -J >"$DIR/iperf3-stream-$i.json" 2>"$DIR/iperf3-stream-$i.err" &
+      iperf3 -c 127.0.0.1 -p "$p" ${DSNDBUF_M:+-w "${DSNDBUF_M}M"} -t "$((LEG_A_SEC + 5))" -J >"$DIR/iperf3-stream-$i.json" 2>"$DIR/iperf3-stream-$i.err" &
       IPERF_CLI_PIDS+=("$!")
     done
     sampler "$(( $(date +%s) + LEG_A_SEC + 16 ))" "$DIR" &
@@ -321,7 +323,7 @@ else
 fi
 for i in $(seq 1 "$NSTREAMS"); do
   p=$((IPERF_PORT + i))
-  iperf3 -c 127.0.0.1 -p "$p" -t "$TOTAL_LOAD" -J >"$OUT/iperf3-stream-$i.json" 2>&1 &
+  iperf3 -c 127.0.0.1 -p "$p" ${DSNDBUF_M:+-w "${DSNDBUF_M}M"} -t "$TOTAL_LOAD" -J >"$OUT/iperf3-stream-$i.json" 2>&1 &
   IPERF_CLI_PIDS+=("$!")
 done
 echo "IPERF x$NSTREAMS 已启动 (${TOTAL_LOAD}s, ports $((IPERF_PORT + 1))-$((IPERF_PORT + NSTREAMS)))"
@@ -412,6 +414,27 @@ if [ "$HAS_B" = 1 ]; then
   if [ "${snd_ret:-}" = "0" ] && [ "${mem_ret:-}" = "0" ] && [ "$tb_n" -gt 0 ] && [ "$tb_bad" -eq 0 ]; then
     crit2=PASS
   fi
+fi
+
+# ============ GATE-R (v2 剂量病灶 gate, 修正令): A 腿 5150 页级剂量下控制退化任一 -> 病灶实锤 ============
+if [ "${GATE_R:-0}" = 1 ] && [ "$LEG" = A ]; then
+  ctl_fail=$(grep -c 'EVENT disconnect\|EVENT connect_fail\|EVENT write_fail\|EVENT corrupt_echo' "$OUT/ctl-a.log" 2>/dev/null)
+  ctl_fail=${ctl_fail:-0}
+  p95=$(grep -o 'ms=[0-9]*' "$OUT/ctl-a.log" 2>/dev/null | grep -o '[0-9]*$' | sort -n | awk '{a[NR]=$1} END{if (NR>0) print a[int((NR*95+99)/100)]}')
+  p95=${p95:--1}
+  ab_a=$(nv TcpExtTCPAbortOnMemory "$OUT/nstat_after_A.txt"); ab_a=${ab_a:-0}
+  gr=NO
+  { [ "$ab_a" -ge 1 ] || [ "$ctl_fail" -ge 1 ] || [ "$p95" -ge 5000 ]; } && gr=YES
+  {
+    echo "=== GATE-R (v2 剂量: pages_div=${PAGES_DIV:-24} sndbuf=${DSNDBUF_M:-off}M streams=$NSTREAMS) ==="
+    echo "GATE_R aborts=$ab_a ctl_fail=$ctl_fail ctl_p95_ms=$p95 pressures_before=$bp after_A=$ap"
+    if [ "$gr" = YES ]; then
+      echo "GATE_R_VERDICT: DISEASE_CONFIRMED (控制退化实锤, 进 B 腿对比)"
+    else
+      echo "GATE_R_VERDICT: PARKED_FINAL (5150 页剂量下控制流全程零退化, 真无病灶, 不再重试)"
+    fi
+  } | tee "$OUT/summary_gate_r.txt"
+  exit 0
 fi
 
 verdict=FAIL
