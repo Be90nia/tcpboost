@@ -46,25 +46,30 @@ def parse_timeseries(path, trim_s):
     }
 
 
-# ss -tin: 头行 ESTAB ... local:port peer:port, 随后缩进 info 行含 cwnd:N pacing_rate X
-HDR = re.compile(r"ESTAB\s+\S+\s+\S+\s+(\S+):(\d+)\s+(\S+):(\d+)")
+# ss -tin state established 的头行不带 ESTAB 列 (状态过滤后省略):
+# "0 3339633 127.0.0.1:46560 127.0.0.1:5209" = Recv-Q Send-Q Local Peer;
+# 缩进 info 行含 cwnd:N pacing_rate X (速率多为裸 bps)
+TUPLE = re.compile(r"(\S+):(\d+)\s+(\S+):(\d+)\s*$")
 CW = re.compile(r"\bcwnd:(\d+)")
 PR = re.compile(r"\bpacing_rate ([0-9.]+)([KMGT]?)")
 
 
 def parse_ss_log(path):
-    conns = defaultdict(list)  # (stream_port, peer) -> [(epoch, cwnd, pacing_bps)]
+    conns = defaultdict(list)  # (local_tuple, peer_tuple) -> [(epoch, cwnd, pacing_bps)]
     epoch = None
     cur = None
     unit = {"": 1.0, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12}
     with open(path) as f:
         for line in f:
-            m = HDR.search(line)
-            if m:
-                cur = (m.group(2), m.group(3))
-                continue
             if line.startswith("==="):
                 epoch = int(re.search(r"epoch=(\d+)", line).group(1))
+                cur = None
+                continue
+            if line[:1].strip() != "":
+                # 非缩进行 = 连接头行 (Recv-Q Send-Q Local Peer); 无元组则非头行
+                # key 用完整元组 (回环下两端 IP 相同, 端口才区分连接)
+                m = TUPLE.search(line.rstrip("\n"))
+                cur = (m.group(1) + ":" + m.group(2), m.group(3) + ":" + m.group(4)) if m else None
                 continue
             if cur is None or epoch is None:
                 continue
@@ -90,6 +95,26 @@ def parse_ss_log(path):
     }
 
 
+def parse_streams(streams_dir):
+    # iperf3 -J 的 jsonl: 每行数值 ∝ 该区间字节 (区间等长), 文件Σ ∝ 流总字节。
+    # ss 点采样在 netem+TCG 下 tick 间摆动 20 倍, ±5% 判定不可用 —
+    # total/min 的权威口径用这里的 iperf3 记账 (run c2v2a0/aG 实证)
+    per = {}
+    for f in sorted(Path(streams_dir).glob("stream-*.jsonl")):
+        vals = [float(x) for x in f.read_text().split() if x not in ("", "0")]
+        if vals:
+            per[f.stem] = sum(vals)
+    if not per:
+        return {}
+    return {
+        "iperf3_total_units": round(sum(per.values()) / 1e9, 1),
+        "iperf3_min_stream_units": round(min(per.values()) / 1e9, 1),
+        "iperf3_max_stream_units": round(max(per.values()) / 1e9, 1),
+        "iperf3_min_over_mean": round(min(per.values()) / statistics.mean(per.values()), 3),
+        "iperf3_streams": len(per),
+    }
+
+
 def main():
     out_dir = Path(sys.argv[1])
     trim_s = 120
@@ -107,6 +132,9 @@ def main():
         res["ss_log"] = True
     else:
         res["ss_log"] = False
+    st = out_dir / "streams"
+    if st.is_dir():
+        res.update(parse_streams(st))
     print(json.dumps(res, ensure_ascii=False, indent=1))
 
 
