@@ -36,6 +36,10 @@ on:
         description: 'tin 瓶颈 tbf 限速 (v2 修正令: 120Mbit, 8 流 133Mbps 需求 = 1.11x 容量真满载)'
         required: false
         default: '120Mbit'
+      bytes_m:
+        description: 'tin 单流字节 MB (大批压低慢启动占比: 62.5M 时批 total 接近瓶颈容量)'
+        required: false
+        default: '62.5M'
       soak_loss:
         description: 'netem 丢包率'
         required: false
@@ -110,7 +114,7 @@ jobs:
             "REPO='$GITHUB_WORKSPACE' MODE='probe' LEG_SEC='${{ inputs.soak_duration }}' \
              SMOKE_SEC='${{ inputs.smoke_sec }}' SHAPE_REQ='${{ inputs.shape_req }}' \
              LOSS_PCT='${{ inputs.soak_loss }}' RTT_HALF_MS='${{ inputs.soak_delay_ms }}' \
-             OUT=/var/log/tcpboost-soak/qdisc_tin \
+             BYTES='${{ inputs.bytes_m }}' OUT=/var/log/tcpboost-soak/qdisc_tin \
              /bin/bash $GITHUB_WORKSPACE/scripts/qdisc_tin_ab.sh"
 
       - name: Tin probe verdict
