@@ -200,6 +200,39 @@ def compute_psi(epochs, flows, dt):
     }
 
 
+def permutation_p(epochs, flows, observed_psi, n_perm=2000, seed=42):
+    """独立置换检验: 各流 UP 标记在其稳态 tick 内独立打乱 → PSI_state 零分布单侧 p 值。"""
+    import random
+    rng = random.Random(seed)
+    st = steady_start(flows)
+    order = sorted(flows)
+    flow_ticks = {f: [ep for ep in epochs if ep in flows[f] and ep >= st[f]] for f in order}
+    up = {f: [1 if phase_of(flows[f][ep]) == "UP" else 0 for ep in flow_ticks[f]] for f in order}
+    pos = {f: {ep: i for i, ep in enumerate(flow_ticks[f])} for f in order}
+
+    def psi_from(upmap):
+        obs = tot = 0.0
+        for ep in epochs:
+            active = [f for f in order if ep in pos[f]]
+            if len(active) < 2:
+                continue
+            k = sum(upmap[f][pos[f][ep]] for f in active)
+            obs += k * (k - 1) / 2.0
+            tot += len(active) * (len(active) - 1) / 2.0
+        q = {f: (sum(upmap[f]) / len(upmap[f]) if upmap[f] else 0.0) for f in order}
+        pairs = [q[a] * q[b] for i, a in enumerate(order) for b in order[i + 1:]]
+        exp = statistics.mean(pairs)
+        return (obs / tot) / exp if (tot and exp > 0) else None
+
+    null = [psi_from({f: rng.sample(up[f], len(up[f])) for f in order}) for _ in range(n_perm)]
+    null = [v for v in null if v is not None]
+    if observed_psi is None or not null:
+        return None
+    ge = sum(1 for v in null if v >= observed_psi)
+    return {"p_one_sided": round(ge / len(null), 4), "null_mean": round(statistics.mean(null), 3),
+            "null_p95": round(sorted(null)[int(len(null) * 0.95)], 3), "n_perm": len(null)}
+
+
 def load_stream_series(stream_path):
     recs = []
     for line in stream_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -320,14 +353,16 @@ def main():
         json_out = args[args.index("--json") + 1]
     if "--weak" in args:
         weak_set = {int(x) for x in args[args.index("--weak") + 1].split(",") if x}
+    perm_n = int(args[args.index("--perm") + 1]) if "--perm" in args else 0
     epochs, flows = parse_ss(out_dir / "ss_samples.log")
     if not epochs:
         print("FATAL: ss_samples.log 无 tick")
         sys.exit(1)
     dt = tick_dt(epochs)
     psi = compute_psi(epochs, flows, dt)
+    perm = permutation_p(epochs, flows, psi["psi_state"], perm_n) if perm_n else None
     align = analyze_collapse_align(out_dir, epochs, flows, psi, weak_set)
-    res = {"dir": str(out_dir), "psi": psi, "collapse_align": align}
+    res = {"dir": str(out_dir), "psi": psi, "perm": perm, "collapse_align": align}
 
     print(f"## 相位同步与 collapse↔probeUP 对齐 — `{out_dir.name}`")
     print()
@@ -336,6 +371,9 @@ def main():
           f"(观测 pair-tick 重合率 {psi['psi_state_obs_pair_rate']} vs 独立期望 {psi['psi_state_exp_pair_rate']}; "
           f"{psi['pair_coincident_ticks']}/{psi['pair_total_ticks']} pair-ticks)")
     print(f"- PSI_start = {psi['psi_start']} (观测 {psi['psi_start_obs']} vs 泊松期望 {psi['psi_start_exp']})")
+    if perm:
+        print(f"- 置换检验(各流稳态 UP 独立打乱 {perm['n_perm']} 次): null 均值 {perm['null_mean']}, "
+              f"p95 {perm['null_p95']}, 单侧 p = {perm['p_one_sided']}")
     print(f"- 判读: PSI_state {'≥' if (psi['psi_state'] or 0) >= PSI_SYNC_THRESHOLD else '<'} {PSI_SYNC_THRESHOLD} → "
           f"{'同步签名' if (psi['psi_state'] or 0) >= PSI_SYNC_THRESHOLD else '无同步签名'}")
     print()
