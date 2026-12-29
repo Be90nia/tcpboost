@@ -99,11 +99,12 @@ if [ -f "$(dirname "$0")/rig_gate.sh" ]; then
   fi
 fi
 # Measurement verdict = 采样/环境质量 (issue #1 三 verdict 之 Measurement)
-# Rig verdict = 瓶颈形成有效性; rig_gate 的 measurement 类失败同时判 Measurement=INVALID
+# 单一权威 = rig_gate FAILURE_CLASS (R1 口径后 rig_gate 独占环境门; 本脚本 ENV_GATE 降级为
+# 信息性细节, 避免双口径打架 — run 52451457394 实锤: rig VALID 而 ENV_GATE 按 minrtt/srtt 旧式 FAIL)
 MEASUREMENT_VERDICT="SKIP"
-if [ "$ENV_GATE" = "FAIL" ] || [ "$RIG_FAILURE" = "measurement" ]; then
+if [ "$RIG_FAILURE" = "measurement" ]; then
   MEASUREMENT_VERDICT="INVALID"
-elif [ -f "$SS_LOG" ] || [ "$RIG_VERDICT" != "SKIP" ]; then
+elif [ "$RIG_VERDICT" != "SKIP" ]; then
   MEASUREMENT_VERDICT="OK"
 fi
 

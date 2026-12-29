@@ -174,7 +174,10 @@ stream_watcher() {
     # {"ts":<区间起始绝对 epoch>,"s":..,"e":..,"bps":..} — 权威交付口径 (iperf3 逐流记账);
     # jq 缺席时回退 legacy 裸值行 (c2gate_parse/perflow_analysis 双格式兼容)
     rot_out=$(iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$STREAM_ROTATE_SEC" "${lim_args[@]}" -J 2>/dev/null \
-      | jq -rc --argjson ts "$t0" '.intervals[] | {ts: ($ts + .sums.start), s: .sums.start, e: .sums.end, bps: .sums.bits_per_second}' 2>/dev/null) || rot_out=""
+      | jq -rc --argjson ts "$t0" '.intervals[]
+        | (if (.sums|type) == "object" then .sums elif (.sums|type) == "array" then .sums[0] else . end)
+        | select(.bits_per_second != null and .start != null)
+        | {ts: ($ts + .start), s: .start, e: .end, bps: .bits_per_second}' 2>/dev/null) || rot_out=""
     if [ -n "$rot_out" ]; then
       printf '%s\n' "$rot_out" >> "$log"
     else

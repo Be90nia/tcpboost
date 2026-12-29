@@ -44,8 +44,8 @@ def load_flow(f):
                 o = json.loads(line)
                 recs.append((float(o["ts"]), float(o.get("e", 0)) - float(o.get("s", 0)),
                              float(o["bps"])))
-            except (json.JSONDecodeError, KeyError, ValueError):
-                pass
+            except (json.JSONDecodeError, KeyError, ValueError, TypeError):
+                pass  # iperf3 null 字段/畸形行跳过 (run 52451457394 实锤: bps null → TypeError)
         else:
             try:
                 legacy.append(float(line))
