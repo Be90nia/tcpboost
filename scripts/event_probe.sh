@@ -55,16 +55,40 @@ start() {
   for e in tcpb_up tcpb_down tcpb_refill tcpb_cycle; do echo "-:$e" >> "$TR/kprobe_events" 2>/dev/null; done
   # x86_64: arg0=%di = struct sock *sk (bbr-xanmod.c 1570/1585/1605); set_cycle_idx 另带 arg1=%si = cycle_idx
   # 注意: 不能用 pipe|while — 子 shell 会丢 reg_ok 计数; resolved 是空格分隔的符号名, for 词循环安全
+  # 注册阶梯 (每符号独立, 失败降下一级, 诊断留 probe_regdiag.txt):
+  #   L1 = 符号+sk fetch;  L2 = 符号+4+sk (IBT 内核入口是 endbr64, 禁 probe → 跳 4 字节);
+  #   L3 = 裸符号 (连 fetch 语法都被拒时的最后手段, 无流 id 只剩时间戳)
+  kreg() {  # $1=event $2=定义行 → 0=成功
+    echo "-:$1" >> "$TR/kprobe_events" 2>/dev/null
+    echo "$2" >> "$TR/kprobe_events" 2>/dev/null && [ -d "$TR/events/kprobes/$1" ]
+  }
+  : > "$OUT/probe_regdiag.txt"
   for sym in $resolved; do
     [ -n "$sym" ] || continue
     case "$sym" in
-      bbr_start_bw_probe_up*)   echo "p:tcpb_up $sym sk=%di:x64" >> "$TR/kprobe_events" && echo 1 > "$TR/events/kprobes/tcpb_up/enable" && reg_ok=$((reg_ok + 1)) ;;
-      bbr_start_bw_probe_down*)  echo "p:tcpb_down $sym sk=%di:x64" >> "$TR/kprobe_events" && echo 1 > "$TR/events/kprobes/tcpb_down/enable" && reg_ok=$((reg_ok + 1)) ;;
-      bbr_start_bw_probe_refill*) echo "p:tcpb_refill $sym sk=%di:x64" >> "$TR/kprobe_events" && echo 1 > "$TR/events/kprobes/tcpb_refill/enable" && reg_ok=$((reg_ok + 1)) ;;
-      bbr_set_cycle_idx*)        echo "p:tcpb_cycle $sym sk=%di:x64 idx=%si:x32" >> "$TR/kprobe_events" && echo 1 > "$TR/events/kprobes/tcpb_cycle/enable" && reg_ok=$((reg_ok + 1)) ;;
+      bbr_start_bw_probe_up*)    evt=tcpb_up;    args="sk=%di:x64" ;;
+      bbr_start_bw_probe_down*)  evt=tcpb_down;  args="sk=%di:x64" ;;
+      bbr_start_bw_probe_refill*) evt=tcpb_refill; args="sk=%di:x64" ;;
+      bbr_set_cycle_idx*)        evt=tcpb_cycle; args="sk=%di:x64 idx=%si:x32" ;;
+      *) continue ;;
     esac
+    lvl=""
+    if kreg "$evt" "p:$evt $sym $args"; then lvl="L1:$sym"
+    elif kreg "$evt" "p:$evt $sym+4 $args"; then lvl="L2:$sym+4 (L1 EINVAL — 疑 endbr64/IBT)"
+    elif kreg "$evt" "p:$evt $sym"; then lvl="L3:$sym 无 fetch (fetch 语法被拒, 无流 id)"
+    fi
+    if [ -n "$lvl" ]; then
+      echo "$evt: $lvl" >> "$OUT/probe_regdiag.txt"
+      echo 1 > "$TR/events/kprobes/$evt/enable" && reg_ok=$((reg_ok + 1)) || echo "$evt: enable 失败" >> "$OUT/probe_regdiag.txt"
+    else
+      echo "$evt: 三级注册全败 ($sym) — 见 dmesg 尾部" >> "$OUT/probe_regdiag.txt"
+    fi
   done
-  [ "$reg_ok" -gt 0 ] || { echo "FATAL: 全部 kprobe 注册失败 (符号存在但不可挂?)"; exit 1; }
+  [ "$reg_ok" -gt 0 ] || {
+    dmesg 2>/dev/null | tail -5 >> "$OUT/probe_regdiag.txt" || true
+    echo "FATAL: 全部 kprobe 注册失败 (L1/L2/L3 阶梯全灭, 诊断见 probe_regdiag.txt) — 替代: measurement-only tracepoint (需内核改动, design M2/M5)"
+    exit 1
+  }
   # 加大 buffer 防高频覆盖丢事件 (30m × 8 流 × ~1 事件/2-3s ≈ 万级, 默认 buffer 通常够, 这是保险)
   echo 4096 > "$TR/buffer_size_kb" 2>/dev/null || echo "WARN: buffer_size_kb 调整失败 (沿用默认)"
   echo 1 > "$TR/tracing_on" || { echo "FATAL: tracing_on 失败"; exit 1; }
