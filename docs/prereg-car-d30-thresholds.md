@@ -1,6 +1,6 @@
 # prereg: CAR/D30 验收阈值冻结（验收侧）
 
-状态: **冻结 (FROZEN)** ｜ 冻结日期: 2026-12-30 ｜ 阶段: V3（issue #1 执行序第 3 步）
+状态: **冻结 (FROZEN)** ｜ 冻结日期: 2026-12-29（提交 8dff414；2026-12-30 为笔误，M4 审计 F12 更正）｜ 阶段: V3（issue #1 执行序第 3 步）
 纪律: 本文件只管验收侧（R_ref_acc / CAR / D30 / collapse / 公平），与 guard 侧
 `docs/prereg-srp-thresholds.md`（srv_base 族）**互不引用**——R_ref_acc 不取自任何 M4/guard 内部量
 （M3 纪律，见 docs/bbrplusv3-vnext-design.md §3.2）。冻结后修改本文件 = 判据变更，须 PM 显式批准
@@ -71,4 +71,4 @@ D30_i = duration(R_i(t) < 0.30 × R_ref_acc) / T
 
 | 日期 | 变更 | 批准 |
 |---|---|---|
-| 2026-12-30 | 初版冻结（V3 管道验证期；R_ref_acc 数值待 S0 臂跑后回填） | PM（V3 任务书） |
+| 2026-12-29 | 初版冻结（V3 管道验证期；R_ref_acc 数值待 S0 臂跑后回填） | PM（V3 任务书） |

@@ -1,6 +1,6 @@
 # prereg: SRP/guard srv_base 阈值族（guard 侧）
 
-状态: **冻结 (FROZEN)** ｜ 冻结日期: 2026-12-30 ｜ 阶段: V3（issue #1 执行序第 3 步）
+状态: **冻结 (FROZEN)** ｜ 冻结日期: 2026-12-29（提交 8dff414；2026-12-30 为笔误，M4 审计 F12 更正）｜ 阶段: V3（issue #1 执行序第 3 步）
 范围: 本文件只管 guard 侧运行时量 **srv_base 阈值族**；验收侧 R_ref_acc / CAR / D30 冻结于
 `docs/prereg-car-d30-thresholds.md`，**两文件互不引用**——srv_base 的公式与数值不进入任何验收
 判定，R_ref_acc 不取自 srv_base/aggregate_ema/N_active 任何内部量（M3 纪律，
@@ -43,4 +43,4 @@ srv_base(flow) = min( floor_i, agg_ema / N_active )
 
 | 日期 | 变更 | 批准 |
 |---|---|---|
-| 2026-12-30 | 初版冻结（V3；M3 命名分离纪律：与 prereg-car-d30-thresholds.md 互不引用） | PM（V3 任务书） |
+| 2026-12-29 | 初版冻结（V3；M3 命名分离纪律：与 prereg-car-d30-thresholds.md 互不引用） | PM（V3 任务书） |
