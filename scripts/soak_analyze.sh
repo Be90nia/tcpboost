@@ -226,12 +226,13 @@ END {
   else if (warn_count > 0) final_v = "WARN"
   else final_v = "PASS"
 
-  # 环境门 (fail-fast) + rig verdict 覆盖: INVALID/INCONCLUSIVE 不得计为算法 PASS/FAIL (issue #1)
-  if (env_gate == "FAIL") final_v = "INVALID"
+  # rig verdict 覆盖: INVALID/INCONCLUSIVE 不得计为算法 PASS/FAIL (issue #1)
+  # 旧 ENV_GATE (minrtt/srtt + 总重传) 已被 R1 重基 + rig_gate FAILURE_CLASS 取代 → 只作信息性观测, 不覆盖 verdict
+  # (否则 rig VALID 时 ALGORITHM_VERDICT 被旧口径打成 INVALID, 双口径打架 — run 52475716705 实锤)
   if (rig_verdict == "INVALID") final_v = "INVALID"
   else if (rig_verdict == "INCONCLUSIVE" && final_v != "INVALID") final_v = "INCONCLUSIVE"
   if (env_gate == "FAIL") {
-    printf "\nENV_GATE: FAIL (minrtt/srtt 中位=%s <0.8 或 伪重传=%s%% >2%% 或 max<min %d 行) — 环境无效, 覆盖 PASS/FAIL/WARN\n", gate_ratio, gate_retrans, maxmin_bad
+    printf "\nENV_GATE: FAIL (info only; 权威环境门=rig_gate, 不覆盖 verdict) (旧判据 minrtt/srtt 中位=%s <0.8 或 伪重传=%s%% >2%% 或 max<min %d 行)\n", gate_ratio, gate_retrans, maxmin_bad
   } else if (env_gate == "SKIP") {
     printf "\nENV_GATE: SKIP (无 ss_samples.log, 旧 run 环境门不适用)\n"
   } else {
