@@ -79,6 +79,10 @@ on:
         description: 'V4 弱流 iperf3 -b 限速 Mbit (留空=不限速)'
         required: false
         default: ''
+      params:
+        description: 'V5 runtime module_param 覆盖: "loss_thresh=5;mlfq_loss_rounds=8" (空=默认; 写 /sys/module/tcp_bbrplusv3/parameters/ 并 dump 到 runtime_params.txt)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -174,6 +178,7 @@ jobs:
              WEAK_STREAMS='${{ inputs.weak_streams }}' \
              WEAK_DELAY_SEC='${{ inputs.weak_delay_sec }}' \
              WEAK_LIM_MBIT='${{ inputs.weak_lim_mbit }}' \
+             RUNTIME_PARAMS='${{ inputs.params }}' \
              /bin/bash $GITHUB_WORKSPACE/scripts/soak_test_5h.sh"
 
       - name: Upload soak artifacts

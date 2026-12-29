@@ -36,6 +36,9 @@ STAGGER_SEC="${STAGGER_SEC:-0}"
 WEAK_STREAMS="${WEAK_STREAMS:-0}"
 WEAK_DELAY_SEC="${WEAK_DELAY_SEC:-0}"
 WEAK_LIM_MBIT="${WEAK_LIM_MBIT:-}"
+# V5 时间常数单因素覆盖: "key=value;key2=value2" → 写 /sys/module/tcp_bbrplusv3/parameters/
+# (module_param_named 名, 值按 BBR_UNIT/原始单位; 空=全部默认). 写失败/回读不符即 FATAL
+RUNTIME_PARAMS="${RUNTIME_PARAMS:-}"
 # netem jitter 显式参数 (默认 0=off): delay 第二参数是 jitter, 旧形态 "75ms 75ms" 把
 # min_rtt 锁进 6.6ms 低尾 → BDP 低估 20-60x → cwnd 受限/伪重传 (M4 审计实锤);
 # 慢性效应实验需要 per-flow 状态活满全程, 旋转必须 ≥ DURATION
@@ -70,6 +73,26 @@ if [ -d "$PD" ]; then
     echo "$C2_EARLY_PROBE" > "$PD/c2_early_probe" 2>/dev/null && \
       echo "[$(date -Iseconds)] c2_early_probe=$(cat "$PD/c2_early_probe" 2>/dev/null)"
   fi
+fi
+# V5 runtime 常数覆盖 (单因素): 先写后回读, 不匹配/未知参数/模块缺失一律 FATAL
+if [ -n "$RUNTIME_PARAMS" ]; then
+  [ -d "$PD" ] || { echo "FATAL: RUNTIME_PARAMS 非空但 $PD 不存在 (模块未加载)"; exit 1; }
+  IFS=';' read -ra _kv <<< "$RUNTIME_PARAMS"
+  for kv in "${_kv[@]}"; do
+    [ -n "$kv" ] || continue
+    k="${kv%%=*}"; v="${kv#*=}"
+    [ -f "$PD/$k" ] || { echo "FATAL: 未知 module_param '$k' ($PD/$k 不存在)"; exit 1; }
+    printf '%s\n' "$v" > "$PD/$k" 2>/dev/null || { echo "FATAL: 写 $PD/$k=$v 失败"; exit 1; }
+    got=$(cat "$PD/$k" 2>/dev/null)
+    [ "$got" = "$v" ] || { echo "FATAL: $k 写后回读 '$got' != '$v'"; exit 1; }
+    echo "[$(date -Iseconds)] runtime param 覆盖: $k=$got"
+  done
+fi
+# 全量 dump 当前生效参数 (V5 step0 / 审计; 含 profile 展开后的实际值)
+if [ -d "$PD" ]; then
+  for f in "$PD"/*; do
+    [ -f "$f" ] && printf '%s=%s\n' "$(basename "$f")" "$(cat "$f" 2>/dev/null)"
+  done > "$OUT/runtime_params.txt"
 fi
 
 # ============ 启 netem ============
@@ -135,8 +158,8 @@ tc -s qdisc show dev "$IFACE" >> "$OUT/netem_config.txt" 2>/dev/null
 # BASE_RTT_MS: rig 基准 RTT = netem 单向 delay × 2 (lo 上 dst=src=127.0.0.1, 双向都过整形带) —
 # rig_gate 的 jitter 门 (minrtt/BASE ≥0.8) 以此为分母, 不用 srtt (真瓶颈 srtt 含排队, 物理必然 >minrtt)
 if [ "$IFACE" = "lo" ]; then BASE_RTT_MS=$((DELAY_MS * 2)); else BASE_RTT_MS="$DELAY_MS"; fi
-printf 'IFACE=%s DELAY_MS=%s BASE_RTT_MS=%s JITTER_PCT=%s LOSS=%s TBF_RATE=%s NSTREAMS=%s APP_LIM_MBIT=%s STREAM_ROTATE_SEC=%s CC=%s STAGGER_SEC=%s WEAK_STREAMS=%s WEAK_DELAY_SEC=%s WEAK_LIM_MBIT=%s started_epoch=%s\n' \
-  "$IFACE" "$DELAY_MS" "$BASE_RTT_MS" "$JITTER_PCT" "$LOSS" "${TBF_RATE:-off}" "$NSTREAMS" "${APP_LIM_MBIT:-0}" "$STREAM_ROTATE_SEC" "$CC" "$STAGGER_SEC" "$WEAK_STREAMS" "$WEAK_DELAY_SEC" "${WEAK_LIM_MBIT:-0}" "$(date +%s)" \
+printf 'IFACE=%s DELAY_MS=%s BASE_RTT_MS=%s JITTER_PCT=%s LOSS=%s TBF_RATE=%s NSTREAMS=%s APP_LIM_MBIT=%s STREAM_ROTATE_SEC=%s CC=%s STAGGER_SEC=%s WEAK_STREAMS=%s WEAK_DELAY_SEC=%s WEAK_LIM_MBIT=%s RUNTIME_PARAMS=%s started_epoch=%s\n' \
+  "$IFACE" "$DELAY_MS" "$BASE_RTT_MS" "$JITTER_PCT" "$LOSS" "${TBF_RATE:-off}" "$NSTREAMS" "${APP_LIM_MBIT:-0}" "$STREAM_ROTATE_SEC" "$CC" "$STAGGER_SEC" "$WEAK_STREAMS" "$WEAK_DELAY_SEC" "${WEAK_LIM_MBIT:-0}" "${RUNTIME_PARAMS:-default}" "$(date +%s)" \
   > "$OUT/flow_meta.txt"
 
 # ============ 启 iperf3 server (每流独立端口) ============
