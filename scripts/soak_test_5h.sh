@@ -29,6 +29,13 @@ IPERF_PORT="${IPERF_PORT:-5201}"
 # C2 触发路径 (PROBE_BW cycle phase) 根本不执行, 必须先让 max_bw 定标
 APP_LIM_MBIT="${APP_LIM_MBIT:-}"
 GREEDY_WARMUP_SEC="${GREEDY_WARMUP_SEC:-60}"
+# V4 相位/强弱形态 (docs/prereg-phase-sync.md):
+# STAGGER_SEC: 0=全部同起 | N>0=第 i 流延迟 (i-1)*N 秒 | rand:M=每流 U[0,M] 随机延迟
+# WEAK_STREAMS: 最后 k 条流为弱流 (晚 WEAK_DELAY_SEC 启动; 可选 WEAK_LIM_MBIT 限速)
+STAGGER_SEC="${STAGGER_SEC:-0}"
+WEAK_STREAMS="${WEAK_STREAMS:-0}"
+WEAK_DELAY_SEC="${WEAK_DELAY_SEC:-0}"
+WEAK_LIM_MBIT="${WEAK_LIM_MBIT:-}"
 # netem jitter 显式参数 (默认 0=off): delay 第二参数是 jitter, 旧形态 "75ms 75ms" 把
 # min_rtt 锁进 6.6ms 低尾 → BDP 低估 20-60x → cwnd 受限/伪重传 (M4 审计实锤);
 # 慢性效应实验需要 per-flow 状态活满全程, 旋转必须 ≥ DURATION
@@ -128,8 +135,8 @@ tc -s qdisc show dev "$IFACE" >> "$OUT/netem_config.txt" 2>/dev/null
 # BASE_RTT_MS: rig 基准 RTT = netem 单向 delay × 2 (lo 上 dst=src=127.0.0.1, 双向都过整形带) —
 # rig_gate 的 jitter 门 (minrtt/BASE ≥0.8) 以此为分母, 不用 srtt (真瓶颈 srtt 含排队, 物理必然 >minrtt)
 if [ "$IFACE" = "lo" ]; then BASE_RTT_MS=$((DELAY_MS * 2)); else BASE_RTT_MS="$DELAY_MS"; fi
-printf 'IFACE=%s DELAY_MS=%s BASE_RTT_MS=%s JITTER_PCT=%s LOSS=%s TBF_RATE=%s NSTREAMS=%s APP_LIM_MBIT=%s STREAM_ROTATE_SEC=%s CC=%s started_epoch=%s\n' \
-  "$IFACE" "$DELAY_MS" "$BASE_RTT_MS" "$JITTER_PCT" "$LOSS" "${TBF_RATE:-off}" "$NSTREAMS" "${APP_LIM_MBIT:-0}" "$STREAM_ROTATE_SEC" "$CC" "$(date +%s)" \
+printf 'IFACE=%s DELAY_MS=%s BASE_RTT_MS=%s JITTER_PCT=%s LOSS=%s TBF_RATE=%s NSTREAMS=%s APP_LIM_MBIT=%s STREAM_ROTATE_SEC=%s CC=%s STAGGER_SEC=%s WEAK_STREAMS=%s WEAK_DELAY_SEC=%s WEAK_LIM_MBIT=%s started_epoch=%s\n' \
+  "$IFACE" "$DELAY_MS" "$BASE_RTT_MS" "$JITTER_PCT" "$LOSS" "${TBF_RATE:-off}" "$NSTREAMS" "${APP_LIM_MBIT:-0}" "$STREAM_ROTATE_SEC" "$CC" "$STAGGER_SEC" "$WEAK_STREAMS" "$WEAK_DELAY_SEC" "${WEAK_LIM_MBIT:-0}" "$(date +%s)" \
   > "$OUT/flow_meta.txt"
 
 # ============ 启 iperf3 server (每流独立端口) ============
@@ -206,10 +213,23 @@ stream_watcher() {
   local idx=$1
   local log="$OUT/streams/stream-$idx.jsonl"
   local t0
+  local lim_mbit="$APP_LIM_MBIT"
+  local delay=0
+  local smax
+  if [ "$WEAK_STREAMS" -gt 0 ] && [ "$idx" -gt $(( NSTREAMS - WEAK_STREAMS )) ]; then
+    lim_mbit="$WEAK_LIM_MBIT"
+    delay=$(( delay + WEAK_DELAY_SEC ))
+  fi
+  case "$STAGGER_SEC" in
+    0|"") : ;;
+    rand:*) smax="${STAGGER_SEC#rand:}"; delay=$(( delay + RANDOM % (smax + 1) )) ;;
+    *) delay=$(( delay + (idx - 1) * STAGGER_SEC )) ;;
+  esac
+  [ "$delay" -gt 0 ] && sleep "$delay"
   local -a lim_args=()
-  [ -n "$APP_LIM_MBIT" ] && lim_args=(-b "${APP_LIM_MBIT}M")
+  [ -n "$lim_mbit" ] && lim_args=(-b "${lim_mbit}M")
   # app-limited 形态: 先贪心热身 (exit STARTUP + max_bw 定标), 再进限速循环
-  if [ -n "$APP_LIM_MBIT" ]; then
+  if [ -n "$lim_mbit" ]; then
     iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$GREEDY_WARMUP_SEC" -J 2>/dev/null \
       | grep -oE '"bits_per_second":[[:space:]]*[0-9.]+' | grep -oE '[0-9.]+$' \
       >> "$log" || true

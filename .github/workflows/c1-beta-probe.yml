@@ -63,6 +63,22 @@ on:
         description: 'rig 瓶颈: tbf rate 挂 netem 子级 (默认 400mbit = E0 配方 R4: 1.4x 过载; 留空=无限速瓶颈)'
         required: false
         default: '400mbit'
+      stagger_sec:
+        description: 'V4 启动相位: 0=全同起 | N=第 i 流延迟 (i-1)*N 秒 | rand:M=每流 U[0,M] 秒随机'
+        required: false
+        default: '0'
+      weak_streams:
+        description: 'V4 弱流数 (最后 k 条流; 0=无)'
+        required: false
+        default: '0'
+      weak_delay_sec:
+        description: 'V4 弱流延迟启动秒数 (配合 weak_streams)'
+        required: false
+        default: '0'
+      weak_lim_mbit:
+        description: 'V4 弱流 iperf3 -b 限速 Mbit (留空=不限速)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -154,6 +170,10 @@ jobs:
              JITTER_PCT='${{ inputs.jitter_pct }}' \
              STREAM_ROTATE_SEC='${{ inputs.rotate_sec }}' \
              TBF_RATE='${{ inputs.tbf_rate }}' \
+             STAGGER_SEC='${{ inputs.stagger_sec }}' \
+             WEAK_STREAMS='${{ inputs.weak_streams }}' \
+             WEAK_DELAY_SEC='${{ inputs.weak_delay_sec }}' \
+             WEAK_LIM_MBIT='${{ inputs.weak_lim_mbit }}' \
              /bin/bash $GITHUB_WORKSPACE/scripts/soak_test_5h.sh"
 
       - name: Upload soak artifacts
