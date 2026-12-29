@@ -38,15 +38,17 @@ start() {
   [ -w "$TR/kprobe_events" ] || { echo "FATAL: $TR/kprobe_events 不可写 (root? CONFIG_KPROBE_EVENTS?)"; exit 1; }
   # 候选: 三相位迁移点 + set_cycle_idx (每次相位迁移都调, 若未被内联 = 单探针覆盖全相位)
   local found=0 missing="" resolved="" s full reg_ok=0
+  : > "$OUT/probe_kallsyms.txt"
   for s in bbr_start_bw_probe_up bbr_start_bw_probe_down bbr_start_bw_probe_refill bbr_set_cycle_idx; do
     full=$(resolve_sym "$s")
+    awk -v base="$s" 'index($3, base) == 1' /proc/kallsyms 2>/dev/null >> "$OUT/probe_kallsyms.txt"
     if [ -n "$full" ]; then
       found=$((found + 1)); resolved="$resolved $full"
     else
       missing="$missing $s"
     fi
   done
-  echo "[$(date -Iseconds)] kallsyms: $found/4 probe 符号可解析 (resolved:${resolved:- none} missing:${missing:- none})"
+  echo "[$(date -Iseconds)] kallsyms: $found/4 probe 符号可解析 (resolved:${resolved:- none} missing:${missing:- none}) (原始行见 probe_kallsyms.txt, 含类型字母)"
   [ "$found" -eq 0 ] && { echo "FATAL: kallsyms 无任何 bbrplusv3 probe 符号 (内联/KALLSYMS 关) — 替代: measurement-only tracepoint (design M2/M5, 需内核改动)"; exit 1; }
   [ "$found" -lt 4 ] && echo "WARN: 部分符号不可解析 (编译器内联) — 只挂可解析集, PARTIAL 落 probe_feasibility.txt"
   printf '%s\n' "$resolved" > "$OUT/probe_resolved.txt"
@@ -84,6 +86,16 @@ start() {
       echo "$evt: 三级注册全败 ($sym) — 见 dmesg 尾部" >> "$OUT/probe_regdiag.txt"
     fi
   done
+  # 对照组: 上游主线符号 tcp_sendmsg (exported, 非 static) — 区分 "kprobe 机制全坏" vs
+  # "仅 bbrplusv3 模块符号不可挂"。对照也挂不上 → guest kprobe_events 全局不可用;
+  # 对照可挂而 down 不可挂 → 模块符号/段特异问题 (结论进可行性报告)
+  if kreg tcpb_ctrl "p:tcpb_ctrl tcp_sendmsg"; then
+    echo "control tcp_sendmsg: 注册成功 (L1 裸符号) → kprobe 机制可用, bbrplusv3 模块符号特异不可挂" >> "$OUT/probe_regdiag.txt"
+    echo 1 > "$TR/events/kprobes/tcpb_ctrl/enable" 2>/dev/null
+    echo "-:tcpb_ctrl" >> "$TR/kprobe_events" 2>/dev/null
+  else
+    echo "control tcp_sendmsg: 注册失败 → guest kprobe_events 对模块/内核符号全局不可挂 (CONFIG 层问题)" >> "$OUT/probe_regdiag.txt"
+  fi
   [ "$reg_ok" -gt 0 ] || {
     dmesg 2>/dev/null | tail -5 >> "$OUT/probe_regdiag.txt" || true
     echo "FATAL: 全部 kprobe 注册失败 (L1/L2/L3 阶梯全灭, 诊断见 probe_regdiag.txt) — 替代: measurement-only tracepoint (需内核改动, design M2/M5)"
