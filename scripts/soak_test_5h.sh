@@ -173,14 +173,22 @@ stream_watcher() {
     # per-flow 时序 (V3, issue #1 执行序第 3 步): 每区间一行
     # {"ts":<区间起始绝对 epoch>,"s":..,"e":..,"bps":..} — 权威交付口径 (iperf3 逐流记账);
     # jq 缺席时回退 legacy 裸值行 (c2gate_parse/perflow_analysis 双格式兼容)
-    rot_out=$(iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$STREAM_ROTATE_SEC" "${lim_args[@]}" -J 2>/dev/null \
-      | jq -rc --argjson ts "$t0" '.intervals[]
-        | (if (.sums|type) == "object" then .sums elif (.sums|type) == "array" then .sums[0] else . end)
-        | select(.bits_per_second != null and .start != null)
-        | {ts: ($ts + .start), s: .start, e: .end, bps: .bits_per_second}' 2>/dev/null) || rot_out=""
+    # 原始 JSON 落盘 → jq 提取; jq 输出空 (schema 不认识) 时保留原始 JSON 进 artifact 自证
+    rawf="$OUT/raw-$idx-$t0.json"
+    iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$STREAM_ROTATE_SEC" "${lim_args[@]}" -J > "$rawf" 2>/dev/null || true
+    rot_out=$(jq -rc --argjson ts "$t0" '
+      [ .. | objects | select(has("start") and has("end") and has("bits_per_second")
+                              and ((.end - .start) <= 10)) ]
+      | unique_by([.start, .end])
+      | sort_by(.start)
+      | .[]
+      | select(.bits_per_second > 0)
+      | {ts: ($ts + .start), s: .start, e: .end, bps: .bits_per_second}' "$rawf" 2>/dev/null) || rot_out=""
     if [ -n "$rot_out" ]; then
       printf '%s\n' "$rot_out" >> "$log"
+      rm -f "$rawf"
     else
+      mv "$rawf" "$OUT/raw-debug-$idx-$t0.json" 2>/dev/null || true
       iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$STREAM_ROTATE_SEC" "${lim_args[@]}" -J 2>/dev/null \
         | grep -oE '"bits_per_second":[[:space:]]*[0-9.]+' | grep -oE '[0-9.]+$' \
         >> "$log" || true
