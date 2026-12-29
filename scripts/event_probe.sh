@@ -36,7 +36,29 @@ start() {
     TR=$(find_tracing) || { echo "FATAL: tracefs 不可用 (未挂载且 mount 失败 / CONFIG_TRACING?)"; exit 1; }
   }
   [ -w "$TR/kprobe_events" ] || { echo "FATAL: $TR/kprobe_events 不可写 (root? CONFIG_KPROBE_EVENTS?)"; exit 1; }
-  # 候选: 三相位迁移点 + set_cycle_idx (每次相位迁移都调, 若未被内联 = 单探针覆盖全相位)
+  # 路线 A (新内核, M4-F6+P0): 内置三相位 measurement-only tracepoint, 零 kprobe 依赖
+  local TPDIR="$TR/events/tcpboost"
+  if [ -d "$TPDIR" ]; then
+    local reg_ok=0
+    echo "[$(date -Iseconds)] tracepoint 模式: $TPDIR 存在 (新内核) — 跳过 kprobe 阶梯"
+    for e in tcpboost_probe_up tcpboost_probe_down tcpboost_probe_refill; do
+      echo "-:tcpb_${e#tcpboost_probe_}" >> "$TR/kprobe_events" 2>/dev/null
+      if echo 1 > "$TPDIR/$e/enable" 2>/dev/null; then
+        reg_ok=$((reg_ok + 1))
+        echo "$e: tracepoint enable OK" >> "$OUT/probe_regdiag.txt"
+      else
+        echo "$e: tracepoint enable 失败" >> "$OUT/probe_regdiag.txt"
+      fi
+    done
+    [ "$reg_ok" -gt 0 ] || { echo "FATAL: tracepoint enable 全败 ($TPDIR)"; exit 1; }
+    echo tracepoint > "$OUT/probe_mode.txt"
+    echo 1 > "$TR/tracing_on" || { echo "FATAL: tracing_on 失败"; exit 1; }
+    nohup cat "$TR/trace_pipe" > "$OUT/probe_events.raw" 2>/dev/null &
+    echo $! > "$OUT/probe_events.cat.pid"
+    echo "[$(date -Iseconds)] 事件探针已挂 $reg_ok 个 tracepoint; 采集 → $OUT/probe_events.raw"
+    return 0
+  fi
+  # 路线 B (旧内核回退): kprobe 阶梯 (v7.2.11 实判死 — reports/v5-constants.md §6, 保留只为兼容)
   local found=0 missing="" resolved="" s full reg_ok=0
   : > "$OUT/probe_kallsyms.txt"
   for s in bbr_start_bw_probe_up bbr_start_bw_probe_down bbr_start_bw_probe_refill bbr_set_cycle_idx; do
@@ -106,7 +128,8 @@ start() {
   echo 1 > "$TR/tracing_on" || { echo "FATAL: tracing_on 失败"; exit 1; }
   nohup cat "$TR/trace_pipe" > "$OUT/probe_events.raw" 2>/dev/null &
   echo $! > "$OUT/probe_events.cat.pid"
-  echo "[$(date -Iseconds)] 事件探针已挂 $reg_ok 个探针; 采集 → $OUT/probe_events.raw"
+  echo "[$(date -Iseconds)] 事件探针已挂 $reg_ok 个探针 (kprobe 模式); 采集 → $OUT/probe_events.raw"
+  echo kprobe > "$OUT/probe_mode.txt"
 }
 
 stop() {
@@ -118,6 +141,9 @@ stop() {
       echo 0 > "$TR/events/kprobes/$e/enable" 2>/dev/null
       echo "-:$e" >> "$TR/kprobe_events" 2>/dev/null
     done
+    for e in tcpboost_probe_up tcpboost_probe_down tcpboost_probe_refill; do
+      echo 0 > "$TR/events/tcpboost/$e/enable" 2>/dev/null
+    done
   fi
   if [ -f "$OUT/probe_events.cat.pid" ]; then
     kill "$(cat "$OUT/probe_events.cat.pid")" 2>/dev/null
@@ -125,15 +151,19 @@ stop() {
   fi
   local RAW="$OUT/probe_events.raw"
   [ -f "$RAW" ] || { echo "事件探针: 无采集文件 (start 未执行)"; exit 0; }
-  # trace_pipe 行: <task>-<pid> [cpu] flags <ts.sss>: tcpb_up: bbr_start_bw_probe_up sk=0x...
+  # trace_pipe 行: <task>-<pid> [cpu] flags <ts.sss>: tcpboost_probe_up: sk=0x.. cycle_idx=.. bw=..
+  # (新内核 tracepoint 名) 或 <ts>: tcpb_up: ... (旧内核 kprobe 名) — 双族兼容
   awk '
-    /tcpb_(up|down|refill):/ {
-      ts = ""; evt = ""; sk = ""; cpu = ""
+    /tcpboost_probe_(up|down|refill):/ || /tcpb_(up|down|refill):/ {
+      ts = ""; evt = ""; sk = ""; cpu = ""; bw = ""; cidx = ""
       if (match($0, /[0-9]+\.[0-9]+:/)) ts = substr($0, RSTART, RLENGTH - 1)
       if (match($0, /\[[0-9]+\]/)) cpu = substr($0, RSTART + 1, RLENGTH - 2)
-      evt = $0; sub(/.*tcpb_/, "", evt); sub(/:.*/, "", evt)
+      evt = $0
+      sub(/.*(tcpboost_probe_|tcpb_)/, "", evt); sub(/:.*/, "", evt)
       if (match($0, /sk=0x[0-9a-f]+/)) sk = substr($0, RSTART + 3, RLENGTH - 3)
-      printf "{\"ts\":%s,\"event\":\"tcpb_%s\",\"sk\":\"%s\",\"cpu\":\"%s\"}\n", ts, evt, sk, cpu
+      if (match($0, /bw=[0-9]+/)) bw = substr($0, RSTART + 3, RLENGTH - 3)
+      if (match($0, /cycle_idx=[0-9]+/)) cidx = substr($0, RSTART + 10, RLENGTH - 10)
+      printf "{\"ts\":%s,\"event\":\"%s\",\"sk\":\"%s\",\"cpu\":\"%s\",\"bw\":\"%s\",\"cycle_idx\":\"%s\"}\n", ts, evt, sk, cpu, bw, cidx
     }
   ' "$RAW" > "$OUT/probe_events.jsonl"
   {

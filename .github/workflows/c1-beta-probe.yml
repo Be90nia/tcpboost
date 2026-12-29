@@ -91,6 +91,10 @@ on:
         description: 'iperf3 -i 逐流采样间隔秒 (空=默认 1s; 事件 cell 传 0.2~0.5)'
         required: false
         default: ''
+      tbf_steps:
+        description: '容量阶跃时刻表 "offset_sec:rate,..." (H2′ episode 扰动源; 空=off; 仅 lo+tbf rig)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -189,6 +193,7 @@ jobs:
              RUNTIME_PARAMS='${{ inputs.params }}' \
              EVENT_PROBE='${{ inputs.event_probe }}' \
              EVENT_IPERF_INTERVAL='${{ inputs.event_iperf_interval }}' \
+             TBF_STEPS='${{ inputs.tbf_steps }}' \
              /bin/bash $GITHUB_WORKSPACE/scripts/soak_test_5h.sh"
 
       - name: Upload soak artifacts

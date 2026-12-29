@@ -46,6 +46,9 @@ JITTER_PCT="${JITTER_PCT:-0}"
 # Rig 瓶颈元素 (V2, PM 批准): tbf 管速率, netem 只管 delay/loss — 挂 netem 子级
 # (被测路径之外), yve 先例: tbf 校准瓶颈精度好于 netem rate; 空=off
 TBF_RATE="${TBF_RATE:-}"
+# H2′/A3 容量阶跃旋钮 (M4 F15 缺口): "offset_sec:rate_mbit,offset:rate,..."
+# 相对采样开始的 tbf 改率时刻表; 每次变更落 tbf_steps.log (epoch + ISO + 速率)。仅 lo rig (handle 40: 为 lo 专属)
+TBF_STEPS="${TBF_STEPS:-}"
 # F1 (M4 审计): workflow 导出 BETA/MIN_PACING_RATE 此前无消费点 (beta=64 从未落到内核,
 # 实际一直=模块默认 76); 现真实写进模块参数 (空=跳过), 臂标签自此与内核实态一致
 BETA="${BETA:-}"
@@ -152,6 +155,7 @@ run_analyzer() {
   fi
 }
 on_exit() {
+  [ -n "$STEP_SCHED_PID" ] && kill "$STEP_SCHED_PID" 2>/dev/null
   cleanup_netem
   stop_streams
   for p in "${STREAM_PORTS[@]:-}"; do pkill -f "iperf3 -s -p $p" 2>/dev/null; done
@@ -184,6 +188,31 @@ else
   tc qdisc add dev "$IFACE" root netem delay "${DELAY_MS}ms" ${JIT_ARG}loss "$LOSS" 2>/dev/null
 fi
 echo "[$(date -Iseconds)] netem 已加: $IFACE 双腿 ${DELAY_MS}ms/jitter${JITTER_PCT}%/$LOSS tbf=${TBF_RATE:-off}"
+# 容量阶跃调度器 (H2′ episode 扰动源): 到点 tc replace 改 tbf 速率, 每次落 tbf_steps.log
+# (epoch 为事件分析 T0 锚); 收尾 kill 由 on_exit 统一处理
+STEP_SCHED_PID=""
+if [ -n "$TBF_STEPS" ]; then
+  if [ "$IFACE" != "lo" ] || [ -z "$TBF_RATE" ]; then
+    echo "FATAL: TBF_STEPS 仅支持 lo+tbf rig (parent 40: handle 50: 专属)"; exit 1
+  fi
+  STEP_LOG="$OUT/tbf_steps.log"
+  (
+    T0=$(date +%s)
+    echo "$T0 $(date -Iseconds) tbf_steps_schedule=$TBF_STEPS" > "$STEP_LOG"
+    echo "$TBF_STEPS" | tr ',' '\n' | while IFS= read -r st; do
+      [ -n "$st" ] || continue
+      off="${st%%:*}"; rate="${st#*:}"
+      d=$(( T0 + off - $(date +%s) ))
+      [ "$d" -gt 0 ] && sleep "$d"
+      tc qdisc replace dev "$IFACE" parent 40: handle 50: tbf rate "${rate}mbit" burst 1mb latency 50ms 2>/dev/null \
+        && { echo "$(date +%s) $(date -Iseconds) tbf_rate=${rate}mbit (offset=${off}s)" >> "$STEP_LOG"; \
+             echo "TBF_STEP ${rate}mbit $(date +%s)" > /sys/kernel/tracing/trace_marker 2>/dev/null; } \
+        || echo "$(date +%s) $(date -Iseconds) tbf_step_FAIL rate=${rate} (offset=${off}s)" >> "$STEP_LOG"
+    done
+  ) &
+  STEP_SCHED_PID=$!
+  echo "[$(date -Iseconds)] 容量阶跃调度器已启: $TBF_STEPS (pid=$STEP_SCHED_PID)"
+fi
 
 # Rig Validity Gate 输入: netem 配置 + hash + 流元数据 (issue #1 §2)
 tc qdisc show dev "$IFACE" > "$OUT/netem_config.txt" 2>/dev/null
@@ -191,8 +220,8 @@ tc -s qdisc show dev "$IFACE" >> "$OUT/netem_config.txt" 2>/dev/null
 # BASE_RTT_MS: rig 基准 RTT = netem 单向 delay × 2 (lo 上 dst=src=127.0.0.1, 双向都过整形带) —
 # rig_gate 的 jitter 门 (minrtt/BASE ≥0.8) 以此为分母, 不用 srtt (真瓶颈 srtt 含排队, 物理必然 >minrtt)
 if [ "$IFACE" = "lo" ]; then BASE_RTT_MS=$((DELAY_MS * 2)); else BASE_RTT_MS="$DELAY_MS"; fi
-printf 'IFACE=%s DELAY_MS=%s BASE_RTT_MS=%s JITTER_PCT=%s LOSS=%s TBF_RATE=%s NSTREAMS=%s APP_LIM_MBIT=%s STREAM_ROTATE_SEC=%s CC=%s STAGGER_SEC=%s WEAK_STREAMS=%s WEAK_DELAY_SEC=%s WEAK_LIM_MBIT=%s RUNTIME_PARAMS=%s BETA=%s MIN_PACING_RATE=%s git_sha=%s started_epoch=%s\n' \
-  "$IFACE" "$DELAY_MS" "$BASE_RTT_MS" "$JITTER_PCT" "$LOSS" "${TBF_RATE:-off}" "$NSTREAMS" "${APP_LIM_MBIT:-0}" "$STREAM_ROTATE_SEC" "$CC" "$STAGGER_SEC" "$WEAK_STREAMS" "$WEAK_DELAY_SEC" "${WEAK_LIM_MBIT:-0}" "${RUNTIME_PARAMS:-default}" "${BETA:-unset}" "${MIN_PACING_RATE:-unset}" "$GIT_SHA" "$(date +%s)" \
+printf 'IFACE=%s DELAY_MS=%s BASE_RTT_MS=%s JITTER_PCT=%s LOSS=%s TBF_RATE=%s TBF_STEPS=%s NSTREAMS=%s APP_LIM_MBIT=%s STREAM_ROTATE_SEC=%s CC=%s STAGGER_SEC=%s WEAK_STREAMS=%s WEAK_DELAY_SEC=%s WEAK_LIM_MBIT=%s RUNTIME_PARAMS=%s BETA=%s MIN_PACING_RATE=%s git_sha=%s started_epoch=%s\n' \
+  "$IFACE" "$DELAY_MS" "$BASE_RTT_MS" "$JITTER_PCT" "$LOSS" "${TBF_RATE:-off}" "${TBF_STEPS:-off}" "$NSTREAMS" "${APP_LIM_MBIT:-0}" "$STREAM_ROTATE_SEC" "$CC" "$STAGGER_SEC" "$WEAK_STREAMS" "$WEAK_DELAY_SEC" "${WEAK_LIM_MBIT:-0}" "${RUNTIME_PARAMS:-default}" "${BETA:-unset}" "${MIN_PACING_RATE:-unset}" "$GIT_SHA" "$(date +%s)" \
   > "$OUT/flow_meta.txt"
 
 # ============ 启 iperf3 server (每流独立端口) ============

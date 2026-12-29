@@ -62,6 +62,11 @@ RIG_OUT="$OUT/rig_verdict.txt"
 
 MINRTT_SRTT_MIN=0.8
 SPURIOUS_MAX_PCT=2.5   # R2: 2.0→2.5 (M4 复查 Q3: V4 三 cell mean 1.83 + 3SD≈2.5)
+# R2.1 臂间相对门 (prereg-r2-rig-gate.md §5): 配对批分析侧传对照臂 excess 中位, 门=max(2.5%, 2×对照);
+# 未设置 = 绝对门 (单形态批照旧)。guest 内首判恒为绝对门, 相对门只用于批分析重评估
+if [ -n "${RIG_REL_EXCESS_CTRL_MED:-}" ]; then
+  SPURIOUS_MAX_PCT=$(awk -v c="$RIG_REL_EXCESS_CTRL_MED" 'BEGIN{t = 2*c; print (t>2.5)?t:2.5}')
+fi
 COVERAGE_MIN_PCT=90
 # PACING_BINDING_MIN_PCT 已删: binding 自 PM 终审②降为观测指标, 不作门 (F8: 未用常量清除)
 
@@ -214,6 +219,8 @@ if [ "${demand_mbps}" = "uncapped" ]; then
 else
   demand_ok=$(awk -v d="$demand_mbps" -v c="$p90_total" 'BEGIN{print (d >= 1.1*c)?1:0}')
 fi
+# R2.1: 相对门生效标记写入 verdict (批分析可审计)
+REL_GATE_MARK=${RIG_REL_EXCESS_CTRL_MED:-}
 # ---- R2 formed 主证据: iperf3 记账 p50 (判据与依据见脚本头 R2 块 / docs/prereg-r2-rig-gate.md) ----
 iperf_out=$(cat "$OUT"/streams/stream-*.jsonl 2>/dev/null | awk '
   { ts = ""; bv = ""
@@ -277,7 +284,7 @@ elif [ "$jitter_ratio" != "-1" ] && [ "$(awk -v r="$jitter_ratio" -v t="$MINRTT_
 elif [ "$(awk -v p="$spurious_pct" -v e="$excess_pct" 'BEGIN{print (p<0)?1:0}')" = "1" ]; then
   VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="ss 重传样本为空"
 elif [ "$(awk -v e="$excess_pct" -v t="$SPURIOUS_MAX_PCT" 'BEGIN{print (e<=t)?1:0}')" != "1" ]; then
-  VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="超额重传 ${excess_pct}% > ${SPURIOUS_MAX_PCT}% (总重传 ${spurious_pct}% − 注入 loss ${loss_pct}%, α=1 SACK 下限; R2 阈=M4 三 cell mean+3SD≈2.5)"
+  VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="超额重传 ${excess_pct}% > ${SPURIOUS_MAX_PCT}% (总重传 ${spurious_pct}% − 注入 loss ${loss_pct}%, α=1 SACK 下限; R2 阈=M4 三 cell mean+3SD≈2.5${RIG_REL_EXCESS_CTRL_MED:+; R2.1 相对门对照中位=$RIG_REL_EXCESS_CTRL_MED})"
 elif [ "$cov_pct" != "-1" ] && [ "$(awk -v c="$cov_pct" -v t="$COVERAGE_MIN_PCT" 'BEGIN{print (c>=t)?1:0}')" != "1" ]; then
   VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="采样覆盖率 ${cov_pct}% < ${COVERAGE_MIN_PCT}%"
 elif [ "$formed" != "1" ]; then
@@ -309,7 +316,7 @@ cwnd_limited_pct=$cwnd_lim_pct
 bottleneck_formed=$formed
 capacity_est_mbps=$p90_total demand_mbps=$demand_mbps p50_total=$p50_total
 iperf_p50_mbps=$iperf_p50 iperf_p90_mbps=$iperf_p90 iperf_buckets=$iperf_buckets
-tbf_ref_mbps=$tbf_mbit formed_src=$formed_src
+tbf_ref_mbps=$tbf_mbit formed_src=$formed_src rel_gate_ctrl_med=${REL_GATE_MARK:-off}
 coverage_ticks=$ss_ticks/$ticks (cov=${cov_pct}%)
 csv_rows=$ticks badmaxmin=$badmaxmin parse_errors=$parse_errors
 netem_sha=$netem_sha
