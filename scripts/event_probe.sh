@@ -10,10 +10,17 @@ CMD="${1:-}"
 OUT="${2:-}"
 [ -n "$CMD" ] && [ -n "$OUT" ] || { echo "usage: $0 start|stop <outdir>"; exit 2; }
 
-# kallsyms 符号解析: 首轮可行性实锤 up/refill 全词匹配缺失 (1/3), 疑为 GCC 内联后的
-# .constprop.N/.isra.N 变体或纯内联 — 按前缀子串解析完整符号名; 全无才 FATAL,
+# kallsyms 符号解析: ①up/refill 被编译器内联, 全词匹配缺失 → 前缀子串接 .constprop/.isra 变体;
+# ②6.x rethunk/CFI 内核还有 __pfx_<fn>/__cfi_<fn> 前缀符号且按地址排在真函数前 — 首轮对
+# __pfx 挂 kprobe 直接 EINVAL。规则: 精确名优先, 其次排除 __ 系的前缀命中; 全无才 FATAL,
 # 部分缺失 → 继续但显式 PARTIAL 标记 (不静默降级, 可行性结论按可解析集落档)
-resolve_sym() { awk -v base="$1" 'index($3, base) == 1 { print $3; exit }' /proc/kallsyms 2>/dev/null; }
+resolve_sym() { awk -v base="$1" '
+  index($3, base) == 1 {
+    if ($3 == base) { print $3; found = 1; exit }
+    if ($3 !~ /^__/ && cand == "") cand = $3
+  }
+  END { if (!found && cand != "") print cand }
+' found=0 cand="" /proc/kallsyms 2>/dev/null; }
 
 find_tracing() {
   if [ -d /sys/kernel/tracing ] && [ -w /sys/kernel/tracing ]; then echo /sys/kernel/tracing; return 0; fi
