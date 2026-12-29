@@ -54,8 +54,8 @@ def time_anchor(raw_lines, steps):
             if "TBF_STEP" in parts:
                 i = parts.index("TBF_STEP")
                 try:
-                    epoch = float(parts[i + 2])
-                    ts = float(parts[i - 1].rstrip(":"))
+                    epoch = float(parts[i + 2])                      # TBF_STEP <rate> <epoch>
+                    ts = float(parts[i - 2].rstrip(":"))             # i-1=tracing_mark_write:, i-2=ts:
                     offs.append(epoch - ts)
                 except (ValueError, IndexError):
                     pass
@@ -130,11 +130,17 @@ def rate_at(recs, t0, t1):
 def episodes_for_run(out_dir):
     steps = load_steps(out_dir / "tbf_steps.log")
     downs = [t for t, r in steps if r < 400]  # 降速 T0
-    ups_ev, degraded, n_anchor = load_events(out_dir, steps)
+    ups, degraded, n_anchor = load_events(out_dir, steps)
     flows = load_flow_rates(out_dir)
     data_start = min((recs[0][0] for recs in flows.values()), default=0.0)
     data_end = max((recs[-1][0] + recs[-1][1] for recs in flows.values()), default=0.0)
     eps = []
+    sk_counts = {}
+    for ts, sk in ups:
+        sk_counts[sk] = sk_counts.get(sk, 0) + 1
+    client_sks = [k for k, _ in sorted(sk_counts.items(), key=lambda kv: -kv[1])[:TOP_N_SKS]]
+    client_set = set(client_sks)
+    guard = [(t - 10, t + DEGRADE_S + 190) for t in downs]
     for t0 in downs:
         for name, recs in sorted(flows.items()):
             baseline = rate_at(recs, t0 - BASELINE_WIN_S, t0)
@@ -157,23 +163,18 @@ def episodes_for_run(out_dir):
             tau = end - start
             # 分子: 恢复窗 [start,end) 内全部 Top-N 客户端 sk 的 UP 事件 (口径限制见文件头)
             # 对照: pre-T0 等长窗 + N 个随机窗 (排除所有 episode 邻域 ±10s), 各自全 sk 密度
-            sk_counts = {}
-            for ts, sk in ups:
-                sk_counts[sk] = sk_counts.get(sk, 0) + 1
-            client_sks = [k for k, _ in sorted(sk_counts.items(), key=lambda kv: -kv[1])[:TOP_N_SKS]]
-            win_up = sum(1 for ts, sk in ups if sk in set(client_sks) and start <= ts < end)
+            win_up = sum(1 for ts, sk in ups if sk in client_set and start <= ts < end)
             dur = max(tau, 0.5)
             dens = win_up / dur
             pre_t0 = sum(1 for ts, sk in ups
-                         if sk in set(client_sks) and start - dur <= ts < start) / dur
+                         if sk in client_set and start - dur <= ts < start) / dur
             rnd = []
-            guard = [(t0 - 10, t0 + DEGRADE_S + 190) for t0 in downs]
             for _ in range(N_RANDOM_CONTROLS):
                 s = random.uniform(data_start, max(data_start + 1, data_end - dur))
                 if any(s < g1 + dur and s + dur > g0 for g0, g1 in guard):
                     continue
                 rnd.append(sum(1 for ts, sk in ups
-                               if sk in set(client_sks) and s <= ts < s + dur) / dur)
+                               if sk in client_set and s <= ts < s + dur) / dur)
             ctrl = statistics.median([pre_t0] + rnd) if (rnd or pre_t0 is not None) else None
             ratio = dens / ctrl if (ctrl and ctrl > 0) else None
             eps.append({"flow": name, "t0": t0, "baseline": round(baseline, 2),

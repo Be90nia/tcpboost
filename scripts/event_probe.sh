@@ -160,7 +160,7 @@ stop() {
       if (match($0, /\[[0-9]+\]/)) cpu = substr($0, RSTART + 1, RLENGTH - 2)
       evt = $0
       sub(/.*(tcpboost_probe_|tcpb_)/, "", evt); sub(/:.*/, "", evt)
-      if (match($0, /sk=0x[0-9a-f]+/)) sk = substr($0, RSTART + 3, RLENGTH - 3)
+      if (match($0, /sk=[0-9a-f]+/)) sk = substr($0, RSTART + 3, RLENGTH - 3)  # %pK 哈希无 0x 前缀
       if (match($0, /bw=[0-9]+/)) bw = substr($0, RSTART + 3, RLENGTH - 3)
       if (match($0, /cycle_idx=[0-9]+/)) cidx = substr($0, RSTART + 10, RLENGTH - 10)
       printf "{\"ts\":%s,\"event\":\"%s\",\"sk\":\"%s\",\"cpu\":\"%s\",\"bw\":\"%s\",\"cycle_idx\":\"%s\"}\n", ts, evt, sk, cpu, bw, cidx
