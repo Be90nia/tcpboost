@@ -89,20 +89,36 @@ run_window() { # $1 = c2_early_probe 值; 跑一窗, 输出事件计数到全局
   grep -c 'tcpboost_probe_up:' "$TRACE_DIR/probe_trace_c2$c2.log" 2>/dev/null || echo 0
 }
 
-echo "=== J2/J3/J4. 双窗采集 (c2=off 基线 -> c2=on) ==="
+echo "=== J2/J3/J4. 双窗采集 (c2=off 对照 -> c2=on 主窗) ==="
 CNT_0=$(run_window 0 | tail -1)
 CNT_1=$(run_window 1 | tail -1)
+# grep -c 无匹配时输出 "0" 且 exit 1: 捕获单行 "0" 即可, 勿再 || echo 0 (双输出毒化数值比较)
 for f in "$TRACE_DIR"/probe_trace_c2*.log; do
-  up_n=$(grep -c 'tcpboost_probe_up:' "$f" 2>/dev/null || echo 0)
-  down_n=$(grep -c 'tcpboost_probe_down:' "$f" 2>/dev/null || echo 0)
-  ref_n=$(grep -c 'tcpboost_probe_refill:' "$f" 2>/dev/null || echo 0)
+  up_n=$(grep -c 'tcpboost_probe_up:' "$f" 2>/dev/null)
+  down_n=$(grep -c 'tcpboost_probe_down:' "$f" 2>/dev/null)
+  ref_n=$(grep -c 'tcpboost_probe_refill:' "$f" 2>/dev/null)
+  up_n=${up_n:-0}; down_n=${down_n:-0}; ref_n=${ref_n:-0}
   echo "  事件计数 $f: up=$up_n down=$down_n refill=$ref_n" | tee -a "$LOG"
-  if [ "$up_n" -ge 1 ] && [ "$down_n" -ge 1 ] && [ "$ref_n" -ge 1 ]; then
-    pass "J2 端到端: 三类事件均有落盘 ($f)"
-  else
-    fail_hard "J2 端到端: 事件缺失 up=$up_n down=$down_n refill=$ref_n ($f)"
-  fi
 done
+# J2 主窗判定 (c2=1): 三类事件各 >=1 = 端到端; c2=0 是对照窗, loopback 原生节奏下
+# (无 loss/ECN -> fast path 短路慢路径 -> CRUISE 超时评估不可达) refill/up 可为 0,
+# 只要求仪器存活 (>=1 事件)
+MAIN="$TRACE_DIR/probe_trace_c21.log"
+CTRL="$TRACE_DIR/probe_trace_c20.log"
+M_U=$(grep -c 'tcpboost_probe_up:' "$MAIN" 2>/dev/null); M_U=${M_U:-0}
+M_D=$(grep -c 'tcpboost_probe_down:' "$MAIN" 2>/dev/null); M_D=${M_D:-0}
+M_R=$(grep -c 'tcpboost_probe_refill:' "$MAIN" 2>/dev/null); M_R=${M_R:-0}
+C_T=$(grep -c 'tcpboost_probe_' "$CTRL" 2>/dev/null); C_T=${C_T:-0}
+if [ "$M_U" -ge 1 ] && [ "$M_D" -ge 1 ] && [ "$M_R" -ge 1 ]; then
+  pass "J2 端到端 (主窗 c2=1): 三类事件均有落盘 up=$M_U down=$M_D refill=$M_R"
+else
+  fail_hard "J2 端到端 (主窗 c2=1): 事件缺失 up=$M_U down=$M_D refill=$M_R"
+fi
+if [ "$C_T" -ge 1 ]; then
+  pass "J2 对照窗 (c2=0) 仪器存活: $C_T 事件"
+else
+  fail_hard "J2 对照窗 (c2=0): 零事件 (仪器/iperf 存活性失败)"
+fi
 
 echo "=== J3. C2 生效信号 ==="
 echo "  refill+up 计数: c2=0 -> $CNT_0, c2=1 -> $CNT_1" | tee -a "$LOG"
