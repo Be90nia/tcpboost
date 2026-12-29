@@ -72,6 +72,7 @@ badmaxmin=0; ticks=0; p50_total=0; p90_total=0; p50_active=0
 minrtt_med=-1; ratio_med=-1; spurious_pct=-1; pacing_bind_pct=-1
 app_lim_pct=-1; cwnd_lim_pct=-1; probing_pct=-1; ss_ticks=0
 iperf_p50=-1; iperf_p90=-1; iperf_buckets=0
+# p50_active 已删 (计算后无消费 — SC2034)
 
 # ---- CSV: tick 数 / max>=min 自检 / 瓶颈形成 ----
 csv_stats=$(awk -F, '
@@ -88,10 +89,9 @@ csv_stats=$(awk -F, '
     for (i = 1; i <= n; i++) for (j = i+1; j <= n; j++) if (S[j] < S[i]) { t = S[i]; S[i] = S[j]; S[j] = t }
     p50 = (n % 2) ? S[int((n+1)/2)] : (S[n/2] + S[n/2+1]) / 2
     p90 = S[int(n * 9 / 10 + 0.5)]; if (p90 < 1) p90 = S[n]
-    actsum = 0; for (i = 1; i <= n; i++) actsum += act[i]
-    printf "ticks=%d badmaxmin=%d p50_total=%.1f p90_total=%.1f p50_active=%d", n, badmm + 0, p50, p90, actsum / n
+    printf "ticks=%d badmaxmin=%d p50_total=%.1f p90_total=%.1f", n, badmm + 0, p50, p90
   }' "$CSV" 2>/dev/null)
-[ -n "$csv_stats" ] || { parse_errors=$((parse_errors+1)); csv_stats="ticks=0 badmaxmin=0 p50_total=0 p90_total=0 p50_active=0"; }
+[ -n "$csv_stats" ] || { parse_errors=$((parse_errors+1)); csv_stats="ticks=0 badmaxmin=0 p50_total=0 p90_total=0"; }
 eval "$csv_stats"
 [ "$badmaxmin" -gt 0 ] && INVALID="max<min 自检失败 ($badmaxmin 行)"
 
