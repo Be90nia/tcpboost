@@ -545,6 +545,10 @@ echo "[7c-bis/9] 已注入 A4: PROBE_RTT 期间冻结 lower bound 更新"
 # v2 门 (2026-12-28): 代理流量天然 app-limited, bw_latest 被应用拉低后裸门
 #   每周期误触发 refill→UP (VPS 实测 total -7.4%/min -37.9%); 门 = 上一有效
 #   bw 样本的 is_app_limited (Neal Cardwell 否决 inflight-deficit 提案同款理由)
+# F6 修复 (M4 审计 P1): check_time_to_probe_bw 在 update_cycle_phase 的
+#   CRUISE 与 DOWN 两 case 都被调用, 函数头注入使 C2 原本两相位都会触发,
+#   与「仅 CRUISE」注释不符; 触发条件加 cycle_idx==BBR_BW_PROBE_CRUISE 守卫,
+#   「仅 CRUISE」自本版起为真 (DOWN 相位原生超时/reno coex refill 不受影响)
 # ============================================
 # struct bbr 加 c2_app_lim_prev (锚 = unused_4 行, A5-1 同款注入位)
 sed -i '/u8[[:space:]]*unused_4;/i\
@@ -562,7 +566,10 @@ sed -i '/^static void bbr_update_latest_delivery_signals(/,/^}/ {
 sed -i '/bbr_check_time_to_probe_bw(struct sock/,/^}/ {
   /^\tu32 n;$/a\
   /* tcpboost-c2: cruise far below max_bw -> reprobe now (0=off, gated since v2) */\
-  if (READ_ONCE(bbrplusv3_c2_early_probe)) {\
+  /* tcpboost-c2 F6: check_time_to_probe_bw 可达自 CRUISE 与 DOWN 两 case */\
+  /* (update_cycle_phase switch), C2 仅限 CRUISE 相位触发, 首条件加相位守卫 */\
+  if (READ_ONCE(bbrplusv3_c2_early_probe) &&\
+      bbr->cycle_idx == BBR_BW_PROBE_CRUISE) {\
     if ((u64)bbr->bw_latest * 2 < (u64)bbr_max_bw(sk) && !bbr->c2_app_lim_prev) {\
       bbr_start_bw_probe_refill(sk, 0);\
       return true;\
@@ -602,8 +609,165 @@ sed -n '/bbr_check_time_to_probe_bw(struct sock/,/^}/p' "$BBRPLUSV3_SRC" | \
   echo "FATAL: c2 v2 gate missing in trigger condition"
   exit 1
 }
+# F6 守卫: 触发条件必须含 CRUISE 相位守卫 (check_time_to_probe_bw 双相位可达)
+sed -n '/bbr_check_time_to_probe_bw(struct sock/,/^}/p' "$BBRPLUSV3_SRC" | \
+  grep -q 'bbr->cycle_idx == BBR_BW_PROBE_CRUISE' || {
+  echo "FATAL: c2 CRUISE phase guard missing (F6)"
+  exit 1
+}
 
-echo "[7c-bis3/9] 已注入 C2: 未恢复早重探测 + app-limited v2 门 (默认 off)"
+echo "[7c-bis3/9] 已注入 C2: 未恢复早重探测 + app-limited v2 门 + CRUISE 相位守卫 F6 (默认 off)"
+
+# ============================================
+# 7c-octavus. M4-P0: 三相位 measurement-only tracepoint (tcpboost_probe_*)
+# 来源: docs/bbrplusv3-vnext-design.md M2/M5 预案; kprobe 路线在 v7.2.11 判死
+#   (reports/v5-constants.md §6: bbrplusv3 符号被内联 + built-in 双副本 bbr)
+# 机制: include/trace/events/tcpboost.h 定义 3 个 TRACE_EVENT (refill/up/down),
+#   tcp_bbrplusv3.c CREATE_TRACE_POINTS + 三函数尾注入 trace 调用。
+#   字段: sk / cycle_idx / bw (up=ctx->sample_bw 采样值, down/refill=bbr_max_bw
+#   当前估计)。事件在相位切换点发出: refill=进 REFILL, up=进 UP, down=进 DOWN。
+# measurement-only: 不改任何控制流; tracepoint 走静态跳转 (jump label),
+#   未 enable 时是 NOP, 默认路径零成本。
+# guest 启用: echo 1 > /sys/kernel/tracing/events/tcpboost/tcpboost_probe_up/enable
+#   (down/refill 同理; 或用 events/tcpboost/enable 一键全开)
+#   读取: cat /sys/kernel/tracing/trace (或 trace_pipe); 关闭: echo 0 > .../enable
+# ============================================
+
+# T-0: 生成 trace 事件头 (幂等覆盖写; 标准 TRACE_EVENT 头结构, define_trace.h 两态展开)
+cat > include/trace/events/tcpboost.h <<'EOF'
+/* SPDX-License-Identifier: GPL-2.0 */
+/* tcpboost: measurement-only probe-phase tracepoints (bbrplusv3, M4-P0) */
+#undef TRACE_SYSTEM
+#define TRACE_SYSTEM tcpboost
+
+#if !defined(_TRACE_TCPBOOST_H) || defined(TRACE_HEADER_MULTI_READ)
+#define _TRACE_TCPBOOST_H
+
+#include <linux/tracepoint.h>
+
+TRACE_EVENT(tcpboost_probe_refill,
+	TP_PROTO(const struct sock *sk, unsigned int cycle_idx, unsigned int bw),
+	TP_ARGS(sk, cycle_idx, bw),
+	TP_STRUCT__entry(
+		__field(const void *, sk)
+		__field(unsigned int, cycle_idx)
+		__field(unsigned int, bw)
+	),
+	TP_fast_assign(
+		__entry->sk = sk;
+		__entry->cycle_idx = cycle_idx;
+		__entry->bw = bw;
+	),
+	TP_printk("sk=%p cycle_idx=%u bw=%u", __entry->sk,
+		  __entry->cycle_idx, __entry->bw)
+);
+
+TRACE_EVENT(tcpboost_probe_up,
+	TP_PROTO(const struct sock *sk, unsigned int cycle_idx, unsigned int bw),
+	TP_ARGS(sk, cycle_idx, bw),
+	TP_STRUCT__entry(
+		__field(const void *, sk)
+		__field(unsigned int, cycle_idx)
+		__field(unsigned int, bw)
+	),
+	TP_fast_assign(
+		__entry->sk = sk;
+		__entry->cycle_idx = cycle_idx;
+		__entry->bw = bw;
+	),
+	TP_printk("sk=%p cycle_idx=%u bw=%u", __entry->sk,
+		  __entry->cycle_idx, __entry->bw)
+);
+
+TRACE_EVENT(tcpboost_probe_down,
+	TP_PROTO(const struct sock *sk, unsigned int cycle_idx, unsigned int bw),
+	TP_ARGS(sk, cycle_idx, bw),
+	TP_STRUCT__entry(
+		__field(const void *, sk)
+		__field(unsigned int, cycle_idx)
+		__field(unsigned int, bw)
+	),
+	TP_fast_assign(
+		__entry->sk = sk;
+		__entry->cycle_idx = cycle_idx;
+		__entry->bw = bw;
+	),
+	TP_printk("sk=%p cycle_idx=%u bw=%u", __entry->sk,
+		  __entry->cycle_idx, __entry->bw)
+);
+
+#endif
+
+/* This part must be outside protection */
+#include <trace/define_trace.h>
+EOF
+
+# T-1: tcp_bbrplusv3.c 头部接线 (锚 = #define BBR_VERSION: bbrv3 全系必有;
+#   置于 include 块末尾之后, 其它 trace/events 头已先 include, 仅 tcpboost.h 被展开为定义)
+sed -i '/#define BBR_VERSION/a\
+\
+/* tcpboost-m4p0: probe-phase tracepoints (measurement-only, design M5) */\
+#define CREATE_TRACE_POINTS\
+#include <trace/events/tcpboost.h>' "$BBRPLUSV3_SRC"
+
+# T-2: refill 函数尾 (锚 = 函数体内唯一的 set_cycle_idx REFILL 行)
+sed -i '/^static void bbr_start_bw_probe_refill(struct sock \*sk, u32 bw_probe_up_rounds)/,/^}/ {
+  /^\tbbr_set_cycle_idx(sk, BBR_BW_PROBE_REFILL);$/a\
+\ttrace_tcpboost_probe_refill(sk, bbr->cycle_idx, bbr_max_bw(sk));
+}' "$BBRPLUSV3_SRC"
+
+# T-3: up 函数尾 (raise_inflight_hi_slope 全文件 2 处, 嵌套 range 限定函数体内唯一)
+sed -i '/^static void bbr_start_bw_probe_up(struct sock \*sk, struct bbr_context \*ctx)/,/^}/ {
+  /^\tbbr_raise_inflight_hi_slope(sk);$/a\
+\ttrace_tcpboost_probe_up(sk, bbr->cycle_idx, ctx->sample_bw);
+}' "$BBRPLUSV3_SRC"
+
+# T-4: down 函数尾 (锚 = 函数体内唯一的 set_cycle_idx DOWN 行)
+sed -i '/^static void bbr_start_bw_probe_down(struct sock \*sk)/,/^}/ {
+  /^\tbbr_set_cycle_idx(sk, BBR_BW_PROBE_DOWN);$/a\
+\ttrace_tcpboost_probe_down(sk, bbr->cycle_idx, bbr_max_bw(sk));
+}' "$BBRPLUSV3_SRC"
+
+# tracepoint 守卫组: 头文件 3 事件 + 接线 + 三调用点恰 1 处 + 位置正确
+[ -f include/trace/events/tcpboost.h ] || {
+  echo "FATAL: include/trace/events/tcpboost.h not written"
+  exit 1
+}
+[ "$(grep -c '^TRACE_EVENT(tcpboost_probe' include/trace/events/tcpboost.h)" = "3" ] || {
+  echo "FATAL: tcpboost.h TRACE_EVENT count != 3"
+  exit 1
+}
+[ "$(grep -c '^#define CREATE_TRACE_POINTS$' "$BBRPLUSV3_SRC")" = "1" ] || {
+  echo "FATAL: CREATE_TRACE_POINTS count != 1"
+  exit 1
+}
+[ "$(grep -c '^#include <trace/events/tcpboost.h>$' "$BBRPLUSV3_SRC")" = "1" ] || {
+  echo "FATAL: tcpboost.h include count != 1"
+  exit 1
+}
+for tpev in up down refill; do
+  [ "$(grep -c "trace_tcpboost_probe_${tpev}(sk," "$BBRPLUSV3_SRC")" = "1" ] || {
+    echo "FATAL: trace_tcpboost_probe_${tpev} call count != 1"
+    exit 1
+  }
+done
+sed -n '/^static void bbr_start_bw_probe_up(struct sock \*sk, struct bbr_context \*ctx)/,/^}/p' "$BBRPLUSV3_SRC" | \
+  grep -q 'trace_tcpboost_probe_up' || {
+  echo "FATAL: probe_up trace at wrong position"
+  exit 1
+}
+sed -n '/^static void bbr_start_bw_probe_down(struct sock \*sk)/,/^}/p' "$BBRPLUSV3_SRC" | \
+  grep -q 'trace_tcpboost_probe_down' || {
+  echo "FATAL: probe_down trace at wrong position"
+  exit 1
+}
+sed -n '/^static void bbr_start_bw_probe_refill(struct sock \*sk, u32 bw_probe_up_rounds)/,/^}/p' "$BBRPLUSV3_SRC" | \
+  grep -q 'trace_tcpboost_probe_refill' || {
+  echo "FATAL: probe_refill trace at wrong position"
+  exit 1
+}
+
+echo "[7c-octavus/9] 已注入 M4-P0: 三相位 tracepoint tcpboost_probe_{refill,up,down} (measurement-only)"
 
 # ============================================
 # 7c-ter. tcpboost-A5: STARTUP loss 退出禁用 + startup_max_ms 兜底

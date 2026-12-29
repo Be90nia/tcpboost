@@ -815,6 +815,7 @@ jobs:
              DELAY_MS='$SOAK_DELAY' CC='$SOAK_CC' SAMPLE_INTERVAL='$SOAK_INTERVAL' \
              KALMAN_EN='$KALMAN_EN' PI_EN='$PI_EN' \
              C2_EARLY_PROBE='$C2_EARLY_PROBE' \
+             /bin/bash $GITHUB_WORKSPACE/scripts/probe_trace_smoke.sh 60 && \
              /bin/bash $GITHUB_WORKSPACE/scripts/soak_test_5h.sh"
 
       - name: Upload soak artifacts
