@@ -170,11 +170,18 @@ stream_watcher() {
   fi
   while true; do
     t0=$(date +%s)
-    # iperf3 -J 输出是 tab 缩进 JSON ('\t"bits_per_second":\t<val>,'), ': *' 不匹配 tab;
-    # [0-9.]+ 兼容浮点值
-    iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$STREAM_ROTATE_SEC" "${lim_args[@]}" -J 2>/dev/null \
-      | grep -oE '"bits_per_second":[[:space:]]*[0-9.]+' | grep -oE '[0-9.]+$' \
-      >> "$log" || true
+    # per-flow 时序 (V3, issue #1 执行序第 3 步): 每区间一行
+    # {"ts":<区间起始绝对 epoch>,"s":..,"e":..,"bps":..} — 权威交付口径 (iperf3 逐流记账);
+    # jq 缺席时回退 legacy 裸值行 (c2gate_parse/perflow_analysis 双格式兼容)
+    rot_out=$(iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$STREAM_ROTATE_SEC" "${lim_args[@]}" -J 2>/dev/null \
+      | jq -rc --argjson ts "$t0" '.intervals[] | {ts: ($ts + .sums.start), s: .sums.start, e: .sums.end, bps: .sums.bits_per_second}' 2>/dev/null) || rot_out=""
+    if [ -n "$rot_out" ]; then
+      printf '%s\n' "$rot_out" >> "$log"
+    else
+      iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$STREAM_ROTATE_SEC" "${lim_args[@]}" -J 2>/dev/null \
+        | grep -oE '"bits_per_second":[[:space:]]*[0-9.]+' | grep -oE '[0-9.]+$' \
+        >> "$log" || true
+    fi
     # 流轮转空档标记
     echo "0" >> "$log"
     # iperf3 秒退 (server 忙/死) 时退避, 防热循环刷 0; 正常跑满一轮不 sleep

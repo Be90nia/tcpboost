@@ -90,13 +90,26 @@ fi
 
 # Rig Validity Gate (V2, issue #1 §2): 三值判定 VALID/INVALID/INCONCLUSIVE, 判据钉死在脚本头
 RIG_VERDICT="SKIP"
+RIG_FAILURE="none"
 if [ -f "$(dirname "$0")/rig_gate.sh" ]; then
   bash "$(dirname "$0")/rig_gate.sh" "$OUT" > /dev/null 2>&1
-  [ -f "$OUT/rig_verdict.txt" ] && RIG_VERDICT=$(sed -n 's/^RIG_VERDICT: //p' "$OUT/rig_verdict.txt")
+  if [ -f "$OUT/rig_verdict.txt" ]; then
+    RIG_VERDICT=$(sed -n 's/^RIG_VERDICT: //p' "$OUT/rig_verdict.txt")
+    RIG_FAILURE=$(sed -n 's/^FAILURE_CLASS: //p' "$OUT/rig_verdict.txt")
+  fi
+fi
+# Measurement verdict = 采样/环境质量 (issue #1 三 verdict 之 Measurement)
+# Rig verdict = 瓶颈形成有效性; rig_gate 的 measurement 类失败同时判 Measurement=INVALID
+MEASUREMENT_VERDICT="SKIP"
+if [ "$ENV_GATE" = "FAIL" ] || [ "$RIG_FAILURE" = "measurement" ]; then
+  MEASUREMENT_VERDICT="INVALID"
+elif [ -f "$SS_LOG" ] || [ "$RIG_VERDICT" != "SKIP" ]; then
+  MEASUREMENT_VERDICT="OK"
 fi
 
 awk -F, -v out="$OUT" -v env_gate="$ENV_GATE" -v maxmin_bad="$MAXMIN_BAD" \
     -v gate_ratio="$GATE_RATIO" -v gate_retrans="$GATE_RETRANS" -v rig_verdict="$RIG_VERDICT" \
+    -v meas_verdict="$MEASUREMENT_VERDICT" -v rig_failure="$RIG_FAILURE" \
     -v warn_total="$WARN_TOTAL_DROP" -v fail_total="$FAIL_TOTAL_DROP" \
     -v warn_p50="$WARN_P50_DROP" -v fail_min="$FAIL_MIN_DROP" \
     -v warn_orphan="$WARN_ORPHAN_GROW" -v fail_psi="$FAIL_PSI_CPU" \
@@ -225,6 +238,16 @@ END {
   }
 
   printf "\nFAIL=%d WARN=%d\n", fail_count, warn_count
+  # issue #1 三 verdict 并列: Rig (瓶颈形成) / Measurement (采样质量) / Algorithm (控制效果)
+  alg_v = final_v
+  if (rig_verdict != "VALID" || meas_verdict != "OK") alg_v = "SKIP"
+  if (rig_verdict == "INVALID") rig_out = "INVALID"
+  else if (rig_verdict == "INCONCLUSIVE") rig_out = "INCONCLUSIVE"
+  else if (rig_verdict == "VALID") rig_out = "VALID"
+  else rig_out = "SKIP"
+  printf "RIG_VERDICT: %s\n", rig_out
+  printf "MEASUREMENT_VERDICT: %s\n", (meas_verdict == "OK" ? "OK" : (meas_verdict == "INVALID" ? "INVALID" : "SKIP"))
+  printf "ALGORITHM_VERDICT: %s\n", alg_v
   printf "VERDICT: %s\n", final_v
 }' "$CSV" > "$OUT/regression.md"
 
@@ -233,7 +256,12 @@ END {
 if [ -d "$OUT/streams" ]; then
   IPERF_LINE=$(for f in "$OUT"/streams/stream-*.jsonl; do
     [ -f "$f" ] || continue
-    awk '{v=$1+0; if (v > 0) t += v} END {print t + 0}' "$f"
+    # 双格式: V3 JSON 行 {"ts":..,"bps":..} (权威 per-flow 时序) / legacy 裸数值行
+    awk '
+      /^\{/ { if (match($0, /"bps":[0-9.eE+-]+/)) { v = substr($0, RSTART+6, RLENGTH-6) + 0; if (v > 0) t += v } ; next }
+      { v = $1 + 0; if (v > 0) t += v }
+      END { print t + 0 }
+    ' "$f"
   done | awk '
     { s[NR] = $1; tot += $1 }
     END {
@@ -321,6 +349,20 @@ if [ -f "$OUT/rig_verdict.txt" ]; then
     echo ""
     cat "$OUT/rig_verdict.txt"
   } >> "$OUT/regression.md"
+fi
+
+# per-flow 时序分析 (V3): CAR/D30/collapse/恢复/公平 — python3 (宿主 rootfs) 就绪时执行;
+# R_ref_acc 冻结值经环境变量 R_REF_MBPS 传入 (prereg docs/prereg-car-d30-thresholds.md);
+# 未冻结时用本 run 稳态中位数作 provisional S0 (record-only, 不得用于 A/B 判定)
+PERFLOW="$(dirname "$0")/analysis/perflow_analysis.py"
+if [ -f "$PERFLOW" ] && command -v python3 > /dev/null 2>&1; then
+  if python3 "$PERFLOW" "$OUT" ${R_REF_MBPS:+--rref "$R_REF_MBPS"} > "$OUT/perflow.md" 2> "$OUT/perflow.err"; then
+    { echo ""; echo "## Per-flow CAR/D30 (V3 时序管道)"; echo ""; cat "$OUT/perflow.md"; } >> "$OUT/regression.md"
+  else
+    { echo ""; echo "## Per-flow CAR/D30: 分析器失败"; cat "$OUT/perflow.err"; } >> "$OUT/regression.md"
+  fi
+else
+  { echo ""; echo "## Per-flow CAR/D30: SKIP (python3 或分析器不可用)"; } >> "$OUT/regression.md"
 fi
 
 # 渲染人类可读 summary.md

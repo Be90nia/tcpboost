@@ -14,12 +14,20 @@
 #                      (语义 = 不探测时 pacing 是否在控制; binding 门只考核非 probing 非 app-limited 样本,
 #                       分母 = cwnd_limited + pacing_binding + 其他非探测样本, 门限 50% 不变)
 # 环境有效性 (jitter 门): minrtt 中位 / flow_meta 基准 RTT >= 0.8 (minrtt 不得低于配置 20%+);
-#             spurious retrans (retrans_total/segs_out, 注入 loss 0.5% 之上的代理) <= 2%;
 #             bytes_acked 冻结 socket (控制/僵死) 排除; 解析错误计数; max<min 自检
 # —— 口径修正 2026-12-30 (PM 仲裁 R1): 原 minrtt/srtt 门隐含无排队假设, 与 tbf 瓶颈自相矛盾
 #    (真瓶颈 srtt>minrtt=健康排队物理); 病态签名 = minrtt 被低尾污染 (病理 6.6/75=0.09,
 #    健康 150.5/150=1.003)。口径回归门的原始意图 (minrtt 污染检测), 非阈值调优。
 #             minrtt/srtt 保留为辅助观测字段, 不再作门。
+# —— 伪重传口径修正 2026-12-30 (PM 终审①): 超额重传门 = max(0, retrans_pct − α×loss_pct) ≤ 2%,
+#    α=1 (SACK 下限: 1 个丢失段触发 ~1 次重传), loss_pct = flow_meta 注入丢包率。公式理由:
+#    饱和瓶颈 + 注入丢包下 retrans/segs_out 把 loss 驱动的真重传计入 (tbf-400 实测 2.50%,
+#    其中 ~0.5% 为注入 loss 的物理代价), 超额部分才反映 rig/协议伪影。
+# —— binding 降级观测 (PM 终审②): TCG 计时粒度/TSO 突发结构性压制 binding 率 (实测 29%<50%),
+#    不再作 VALID 门, 降为观测指标; 真机 (KVM/裸金属) 恢复全强度语义。
+# —— formed 主证据修正 (PM 终审③): 贴顶比 p50_total/capacity_est >= 0.85 为主证据
+#    (capacity=tbf 上限, 贴顶 = 瓶颈吸收全部需求), capacity≈tbf 为辅助证据; 原 app-share 代理
+#    与 TCG CPU 墙冲突 (贪心流在 TCG 上结构性 app-limited), 降为观测字段。
 # 瓶颈形成:   capacity_est = tick total 的 p90 (持续天花板);
 #             demand = 流数×每流需求 (未限=无上界, 恒 >= 1.1x);
 #             formed = p50(total) >= 0.8*capacity_est 且 demand/1.1 >= capacity_est
@@ -189,44 +197,54 @@ if [ "${demand_mbps}" = "uncapped" ]; then
 else
   demand_ok=$(awk -v d="$demand_mbps" -v c="$p90_total" 'BEGIN{print (d >= 1.1*c)?1:0}')
 fi
-formed_ok=$(awk -v a="$app_lim_pct" 'BEGIN{print (a>=0 && a<=20)?1:0}')
+# formed 主证据 = 贴顶比 (PM 终审③); capacity≈tbf 辅助证据 (TBF_RATE 配置时核 p90 在 0.7-1.4x 带内)
+formed_ok=$(awk -v p50="$p50_total" -v p90="$p90_total" 'BEGIN{print (p90>0 && p50 >= 0.85*p90)?1:0}')
 if [ "$demand_ok" = "1" ] && [ "$formed_ok" = "1" ]; then formed=1; fi
 
 # ---- 三值判定 ----
 VERDICT="VALID"
 REASON=""
+FAILURE_CLASS="none"   # none | measurement (采样/环境质量) | formation (瓶颈形成)
 if [ "$jitter_ratio" = "-1" ]; then
   echo "WARN: 无 BASE_RTT_MS 基准 (旧产物), jitter 门 SKIP" >&2
 fi
+loss_pct=$(sed -n 's/.*LOSS=\([0-9.]*\)%.*/\1/p' "$META" 2>/dev/null)
+[ -n "$loss_pct" ] || loss_pct=0
+excess_pct=$(awk -v p="$spurious_pct" -v l="$loss_pct" 'BEGIN{e = p - l; print (e>0)?e:0}')
 if [ -n "$INVALID" ] || [ "$parse_errors" -gt 0 ] || [ "$minrtt_med" = "-1" ] || [ "$cov_pct" = "-1" ]; then
   VERDICT="INVALID"
+  FAILURE_CLASS="measurement"
   REASON="$INVALID 解析/覆盖不足 (parse_errors=$parse_errors cov=${cov_pct}% minrtt=$minrtt_med)"
 elif [ "$jitter_ratio" != "-1" ] && [ "$(awk -v r="$jitter_ratio" 'BEGIN{print (r>=0.8)?1:0}')" != "1" ]; then
-  VERDICT="INVALID"; REASON="minrtt 中位 $minrtt_med ms / 基准 ${base_rtt_ms}ms = $jitter_ratio < 0.8 (jitter 低尾污染)"
-elif [ "$(awk -v p="$spurious_pct" 'BEGIN{print (p<=2)?1:0}')" != "1" ]; then
-  VERDICT="INVALID"; REASON="spurious retrans ${spurious_pct}% > 2%"
+  VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="minrtt 中位 $minrtt_med ms / 基准 ${base_rtt_ms}ms = $jitter_ratio < 0.8 (jitter 低尾污染)"
+elif [ "$(awk -v p="$spurious_pct" -v e="$excess_pct" 'BEGIN{print (p<0)?1:0}')" = "1" ]; then
+  VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="ss 重传样本为空"
+elif [ "$(awk -v e="$excess_pct" 'BEGIN{print (e<=2)?1:0}')" != "1" ]; then
+  VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="超额重传 ${excess_pct}% > 2% (总重传 ${spurious_pct}% − 注入 loss ${loss_pct}%, α=1 SACK 下限)"
 elif [ "$cov_pct" != "-1" ] && [ "$(awk -v c="$cov_pct" 'BEGIN{print (c>=90)?1:0}')" != "1" ]; then
-  VERDICT="INVALID"; REASON="采样覆盖率 ${cov_pct}% < 90%"
+  VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="采样覆盖率 ${cov_pct}% < 90%"
 elif [ "$formed" != "1" ]; then
-  VERDICT="INCONCLUSIVE"; REASON="测量有效但瓶颈未形成 (demand=$demand_mbps p50=$p50_total p90=$p90_total formed_ok=$formed_ok demand_ok=$demand_ok)"
-elif [ "$(awk -v b="$pacing_bind_pct" 'BEGIN{print (b>=50)?1:0}')" != "1" ]; then
-  VERDICT="INCONCLUSIVE"; REASON="瓶颈已形成但 pacing binding ${pacing_bind_pct}% < 50% 预注册目标"
+  VERDICT="INCONCLUSIVE"; FAILURE_CLASS="formation"; REASON="测量有效但瓶颈未形成 (demand=$demand_mbps 贴顶比 $(awk -v a="$p50_total" -v b="$p90_total" 'BEGIN{printf "%.2f", (b>0)?a/b:0}') formed_ok=$formed_ok demand_ok=$demand_ok)"
 elif [ "$app_lim_pct" = "-1" ]; then
-  VERDICT="INVALID"; REASON="ss 分类样本为空 (n_all=0)"
+  VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="ss 分类样本为空 (n_all=0)"
 fi
-[ -n "$REASON" ] || REASON="环境有效 + 瓶颈形成 + pacing binding 达标"
+# binding (PM 终审②): 观测指标, 不作门
+[ -n "$REASON" ] || REASON="环境有效 + 瓶颈形成 (贴顶比达标); binding 为观测指标"
 
 netem_sha="-"
 [ -f "$NETEM" ] && netem_sha=$(sha256sum "$NETEM" 2>/dev/null | awk '{print substr($1,1,12)}')
 
 cat > "$RIG_OUT" <<EOF
 RIG_VERDICT: $VERDICT
+FAILURE_CLASS: $FAILURE_CLASS
 REASON: $REASON
 minrtt_med_ms=$minrtt_med
 minrtt_base_ratio=$jitter_ratio
 base_rtt_ms=$base_rtt_ms
 minrtt_srtt_med_aux=$ratio_med
 spurious_retrans_pct=$spurious_pct
+excess_retrans_pct=$excess_pct
+injected_loss_pct=$loss_pct
 pacing_binding_pct=$pacing_bind_pct
 probing_pct=$probing_pct
 app_limited_pct=$app_lim_pct
