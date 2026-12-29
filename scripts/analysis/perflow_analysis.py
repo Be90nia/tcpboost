@@ -133,12 +133,20 @@ def main():
     if any(v is None for v in streams.values()):
         print(f"Per-flow 分析: {sum(1 for v in streams.values() if v is None)} 流为 legacy 格式, "
               "无法秒级对齐 — CAR/D30 需要 V3 JSON 时序 (重跑采集)")
-    # R_ref_acc
+    # R_ref_acc (provisional S0: 各流稳态窗 [剔除首 120s] 区间速率中位数 → 再取流间中位数; Mbps 单位)
     prov = False
     if rref is None:
-        means = sorted(statistics.median([r for _, _, r in recs if True] or [0])
-                       for recs in streams.values() if recs)
-        steady_m = statistics.median(m for m in means if m > 0) if any(m > 0 for m in means) else 0
+        means = []
+        for recs in streams.values():
+            if not recs:
+                continue
+            pts = [(ts, b / 1e6) for ts, d, b in recs if d > 0]
+            if not pts:
+                continue
+            t0 = pts[0][0]
+            steady = [r for ts, r in pts if ts - t0 >= STEADY_SKIP_S] or [r for _, r in pts]
+            means.append(statistics.median(steady))
+        steady_m = statistics.median(means) if means else 0
         rref = round(steady_m, 2)
         prov = True
     # 每流

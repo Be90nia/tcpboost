@@ -78,6 +78,7 @@ run_analyzer() {
   [ "$analyzer_done" = 1 ] && return 0
   analyzer_done=1
   [ -s "$OUT/timeseries.csv" ] || return 0   # 启动期 FATAL: 无数据可析
+  salvage_streams   # V3: 收尾时被杀 watcher 的 raw JSON 补齐进 streams/*.jsonl (定义见下)
   local analyze
   analyze="$(dirname "$0")/soak_analyze.sh"
   if [ -x "$analyze" ]; then
@@ -146,6 +147,51 @@ for p in "${STREAM_PORTS[@]}"; do
 done
 echo "[$(date -Iseconds)] iperf3 servers x$NSTREAMS ports=${STREAM_PORTS[*]}"
 
+# V3 per-flow 时序提取: 递归扫 iperf3 JSON 任意 schema (sum/streams 嵌套不限) + [start,end]
+# 去重 + 区间 ≤10s 排除 end-of-test 汇总; 单权威口径 — watcher 与收尾 salvage 共用
+extract_stream_json() {  # $1=raw json 文件, $2=轮转起始 epoch (整数秒)
+  jq -rc --argjson ts "$2" '
+    [ .. | objects | select(has("start") and has("end") and has("bits_per_second")
+                            and ((.end - .start) <= 10)) ]
+    | unique_by([.start, .end])
+    | sort_by(.start)
+    | .[]
+    | select(.bits_per_second > 0)
+    | {ts: ($ts + .start), s: .start, e: .end, bps: .bits_per_second}' "$1" 2>/dev/null
+}
+
+# 收尾 salvage (V3): soak 到点时正在轮转的 watcher 被 stop_streams 杀掉, 其 raw JSON 可能
+# 已由 iperf3 在 SIGTERM 时写完但未 append 进 stream-*.jsonl (run 52465663743: rotate_sec=1800
+# = soak 时长 → 8 流全撞收尾, 仅 1 流侥幸落盘)。分析前从 raw-* 提取, 与已有行 sort -u 去重
+# (同一轮重复提取的 JSON 行字节级一致, 且 ts 首键 10 位定长 → 字典序即时间序)
+salvage_streams() {
+  local raw idx t0 tmp merged w
+  for w in $(seq 1 25); do
+    pgrep -f "iperf3 -c 127.0.0.1" > /dev/null 2>&1 || break
+    sleep 0.2
+  done
+  for raw in "$OUT"/raw-[0-9]*-[0-9]*.json; do
+    [ -f "$raw" ] || continue
+    idx=$(basename "$raw" | sed -E 's/^raw-([0-9]+)-[0-9]+\.json$/\1/')
+    t0=$(basename "$raw" | sed -E 's/^raw-[0-9]+-([0-9]+)\.json$/\1/')
+    tmp=$(mktemp)
+    if extract_stream_json "$raw" "$t0" > "$tmp" && [ -s "$tmp" ]; then
+      mkdir -p "$OUT/streams"
+      merged=$(mktemp)
+      if [ -f "$OUT/streams/stream-$idx.jsonl" ]; then
+        sort -u "$OUT/streams/stream-$idx.jsonl" "$tmp" > "$merged"
+      else
+        sort -u "$tmp" > "$merged"
+      fi
+      mv "$merged" "$OUT/streams/stream-$idx.jsonl"
+      rm -f "$tmp" "$raw"
+    else
+      rm -f "$tmp"
+      mv "$raw" "$OUT/raw-debug-$idx-$t0.json" 2>/dev/null || true
+    fi
+  done
+}
+
 # ============ 流 watcher 循环 (每流 5min 一轮) ============
 STREAM_PIDS=()
 stop_streams() {
@@ -176,14 +222,7 @@ stream_watcher() {
     # 原始 JSON 落盘 → jq 提取; jq 输出空 (schema 不认识) 时保留原始 JSON 进 artifact 自证
     rawf="$OUT/raw-$idx-$t0.json"
     iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$STREAM_ROTATE_SEC" "${lim_args[@]}" -J > "$rawf" 2>/dev/null || true
-    rot_out=$(jq -rc --argjson ts "$t0" '
-      [ .. | objects | select(has("start") and has("end") and has("bits_per_second")
-                              and ((.end - .start) <= 10)) ]
-      | unique_by([.start, .end])
-      | sort_by(.start)
-      | .[]
-      | select(.bits_per_second > 0)
-      | {ts: ($ts + .start), s: .start, e: .end, bps: .bits_per_second}' "$rawf" 2>/dev/null) || rot_out=""
+    rot_out=$(extract_stream_json "$rawf" "$t0") || rot_out=""
     if [ -n "$rot_out" ]; then
       printf '%s\n' "$rot_out" >> "$log"
       rm -f "$rawf"
