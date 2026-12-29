@@ -51,6 +51,14 @@ on:
         description: 'app-limited 形态: 每流 iperf3 -b 限速 Mbit (留空=贪心; C2 GATE-B 用)'
         required: false
         default: ''
+      jitter_pct:
+        description: 'netem jitter 占 delay 的百分比 (默认 0=恒定延迟; 旧形态双参实为 jitter, min_rtt 低尾伪影源)'
+        required: false
+        default: '0'
+      rotate_sec:
+        description: '流旋转秒数 (默认 300; 慢性效应实验传 ≥ soak_duration, 保 per-flow 状态活满全程)'
+        required: false
+        default: '300'
 
 permissions:
   contents: read
@@ -139,6 +147,8 @@ jobs:
              BETA='${{ inputs.beta }}' MIN_PACING_RATE='${{ inputs.min_pacing_rate }}' \
              C2_EARLY_PROBE='${{ env.C2_EARLY_PROBE }}' \
              APP_LIM_MBIT='${{ inputs.app_lim_mbit }}' \
+             JITTER_PCT='${{ inputs.jitter_pct }}' \
+             STREAM_ROTATE_SEC='${{ inputs.rotate_sec }}' \
              /bin/bash $GITHUB_WORKSPACE/scripts/soak_test_5h.sh"
 
       - name: Upload soak artifacts

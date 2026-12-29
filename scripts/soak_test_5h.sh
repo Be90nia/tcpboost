@@ -29,6 +29,10 @@ IPERF_PORT="${IPERF_PORT:-5201}"
 # C2 触发路径 (PROBE_BW cycle phase) 根本不执行, 必须先让 max_bw 定标
 APP_LIM_MBIT="${APP_LIM_MBIT:-}"
 GREEDY_WARMUP_SEC="${GREEDY_WARMUP_SEC:-60}"
+# netem jitter 显式参数 (默认 0=off): delay 第二参数是 jitter, 旧形态 "75ms 75ms" 把
+# min_rtt 锁进 6.6ms 低尾 → BDP 低估 20-60x → cwnd 受限/伪重传 (M4 审计实锤);
+# 慢性效应实验需要 per-flow 状态活满全程, 旋转必须 ≥ DURATION
+JITTER_PCT="${JITTER_PCT:-0}"
 
 ts="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT="$LOG_ROOT/$ts"
@@ -95,16 +99,28 @@ trap 'exit 143' TERM
 trap 'exit 130' INT
 trap 'exit 129' HUP
 
-# lo/eth 上网段 netem (双向同 delay 同 loss) - 模拟报告 §6 条件并加压
+# lo/eth 上网段 netem (双向同 delay 同 loss) - delay 单参=恒定延迟 (无 jitter);
+# 旧行第二参数是 jitter (uniform ±DELAY), 非 jitter_pct 显式传入不加
+JIT_ARG=""
+if [ "$(awk -v p="$JITTER_PCT" 'BEGIN{print (p+0>0)?1:0}')" = "1" ]; then
+  JIT_ARG=$(awk -v d="$DELAY_MS" -v p="$JITTER_PCT" 'BEGIN{printf "%.1fms ", d*p/100}')
+fi
 if [ "$IFACE" = "lo" ]; then
   tc qdisc add dev lo root handle 1: prio bands 4 2>/dev/null
-  tc qdisc add dev lo parent 1:4 handle 40: netem delay "${DELAY_MS}ms" "${DELAY_MS}ms" loss "$LOSS" 2>/dev/null
+  tc qdisc add dev lo parent 1:4 handle 40: netem delay "${DELAY_MS}ms" ${JIT_ARG}loss "$LOSS" 2>/dev/null
   # 把目标 IP 重定向到 band 4 (本机 127.0.0.1)
   tc filter add dev lo protocol ip parent 1:0 prio 3 u32 match ip dst 127.0.0.1 flowid 1:4 2>/dev/null
 else
-  tc qdisc add dev "$IFACE" root netem delay "${DELAY_MS}ms" "${DELAY_MS}ms" loss "$LOSS" 2>/dev/null
+  tc qdisc add dev "$IFACE" root netem delay "${DELAY_MS}ms" ${JIT_ARG}loss "$LOSS" 2>/dev/null
 fi
-echo "[$(date -Iseconds)] netem 已加: $IFACE 双腿 ${DELAY_MS}ms/$LOSS"
+echo "[$(date -Iseconds)] netem 已加: $IFACE 双腿 ${DELAY_MS}ms/jitter${JITTER_PCT}%/$LOSS"
+
+# Rig Validity Gate 输入: netem 配置 + hash + 流元数据 (issue #1 §2)
+tc qdisc show dev "$IFACE" > "$OUT/netem_config.txt" 2>/dev/null
+tc -s qdisc show dev "$IFACE" >> "$OUT/netem_config.txt" 2>/dev/null
+printf 'IFACE=%s DELAY_MS=%s JITTER_PCT=%s LOSS=%s NSTREAMS=%s APP_LIM_MBIT=%s STREAM_ROTATE_SEC=%s CC=%s started_epoch=%s\n' \
+  "$IFACE" "$DELAY_MS" "$JITTER_PCT" "$LOSS" "$NSTREAMS" "${APP_LIM_MBIT:-0}" "$STREAM_ROTATE_SEC" "$CC" "$(date +%s)" \
+  > "$OUT/flow_meta.txt"
 
 # ============ 启 iperf3 server (每流独立端口) ============
 # 单端口 server 一次只接一个测试: 8 个 watcher 抢 1 口 = 假 8 并发
@@ -192,7 +208,7 @@ sample_streams() {
   ss -tin state established "$filt" 2>/dev/null | awk '
     /delivery_rate/ {
       for (i=1;i<=NF;i++) {
-        if ($i == "delivery_rate") { r=$(i+1); sub(/bps,?/,"",r); if (r ~ /Mbps$/) { sub(/Mbps/,"",r); r*=1e6 } else if (r ~ /Kbps$/) { sub(/Kbps/,"",r); r*=1e3 } else if (r ~ /Gbps$/) { sub(/Gbps/,"",r); r*=1e9 } rates[++n]=r }
+        if ($i == "delivery_rate") { r=$(i+1); sub(/bps,?/,"",r); r=r+0; if (r ~ /Mbps$/) { sub(/Mbps/,"",r); r*=1e6 } else if (r ~ /Kbps$/) { sub(/Kbps/,"",r); r*=1e3 } else if (r ~ /Gbps$/) { sub(/Gbps/,"",r); r*=1e9 } rates[++n]=r }
       }
     }
     END { printf "%d %d %d %d %d\n", n, (n>0?min(rates):0), (n>0?max(rates):0), sum(rates), (n>0?int(sum(rates)/n):0) }

@@ -20,7 +20,84 @@ FAIL_PSI_CPU="${FAIL_PSI_CPU:-5}"      # %
 WARN_MEM_RISE="${WARN_MEM_RISE:-5}"    # 绝对 % 增量
 FAIL_LOAD_RISE="${FAIL_LOAD_RISE:-1.0}"
 
-awk -F, -v out="$OUT" -v warn_total="$WARN_TOTAL_DROP" -v fail_total="$FAIL_TOTAL_DROP" \
+# ============ 环境门 (fail-fast, M4 审计新增): 先算, 传给主 awk 做 INVALID 覆盖 ============
+# 权威口径声明: 退化判定只用 iperf3 服务端逐流记账 (streams/*.jsonl);
+# timeseries 的 ss 点采样列在 TCG+netem 下 tick 间摆动 20x (run c2v2a0/aG 实证), 降级为辅助观测
+SS_LOG="$OUT/ss_samples.log"
+ENV_GATE="SKIP"
+MAXMIN_BAD=0
+GATE_RATIO=""
+GATE_RETRANS=""
+if [ -f "$SS_LOG" ]; then
+  ENV_GATE="OK"
+  MAXMIN_BAD=$(awk -F, 'NR>1 && ($6+0)<($4+0){c++} END{print c+0}' "$CSV")
+  EVAL=$(awk '
+    /^[^ \t]/ {
+      # "=== epoch=N ===" 的 "===" 是三个分隔符, split 下标不稳 — 用 regex 提取 (mawk 安全)
+      if ($0 ~ /^===/) {
+        if (match($0, /epoch=[0-9]+/)) epoch = substr($0, RSTART + 6, RLENGTH - 6) + 0
+        cur = ""; next
+      }
+      line = $0; sub(/[ \t]+$/, "", line)
+      m = split(line, f, /[ ]+/)
+      cur = f[m-1] ">" f[m]
+      next
+    }
+    /bytes_acked:/ {
+      if (cur == "" || epoch == 0) next
+      ba = srtt = minrtt = rtot = so = 0
+      for (i = 1; i <= NF; i++) {
+        if (match($i, /^bytes_acked:/))   ba = substr($i, 13) + 0
+        else if (match($i, /^rtt:/))      { split(substr($i, 5), rr, "/"); srtt = rr[1] + 0 }
+        else if (match($i, /^minrtt:/))   minrtt = substr($i, 8) + 0
+        else if (match($i, /^retrans:/))  { split(substr($i, 9), tt, "/"); rtot = tt[2] + 0 }
+        else if (match($i, /^segs_out:/)) so = substr($i, 10) + 0
+      }
+      samples[cur]++
+      if (!(cur in ba1)) ba1[cur] = ba
+      baN[cur] = ba; rtN[cur] = rtot; soN[cur] = so
+      if (srtt > 0 && minrtt > 0) rat[cur] = rat[cur] " " (minrtt / srtt)
+    }
+    END {
+      nr = 0; rtsum = 0; sosum = 0
+      for (k in samples) {
+        if (!(samples[k] == 1 || baN[k] != ba1[k])) continue  # bytes_acked 冻结 = 控制/僵死 socket, 排除
+        rtsum += rtN[k]; sosum += soN[k]
+        mm = split(rat[k], R, " ")
+        for (i = 1; i <= mm; i++) if (R[i] > 0) allrat[++nr] = R[i] + 0
+      }
+      for (i = 1; i <= nr; i++) for (j = i+1; j <= nr; j++) if (allrat[j] < allrat[i]) { t = allrat[i]; allrat[i] = allrat[j]; allrat[j] = t }
+      ratio_med = (nr > 0) ? ((nr % 2) ? allrat[int((nr+1)/2)] : (allrat[nr/2] + allrat[nr/2+1]) / 2) : -1
+      retrans_pct = (sosum > 0) ? rtsum * 100 / sosum : -1
+      printf "RATIO_MED=%.3f RETRANS_PCT=%.2f\n", ratio_med, retrans_pct
+    }
+  ' "$SS_LOG")
+  GATE_RATIO=$(echo "$EVAL" | sed -n 's/.*RATIO_MED=\([-0-9.]*\).*/\1/p')
+  GATE_RETRANS=$(echo "$EVAL" | sed -n 's/.*RETRANS_PCT=\([-0-9.]*\).*/\1/p')
+  # 任一门不过 → 环境无效
+  if [ "${GATE_RATIO:-0}" = "-1" ] || [ -z "$GATE_RATIO" ]; then
+    ENV_GATE="FAIL"   # 无有效 minrtt/srtt 样本 = 采样或环境坏
+  elif [ "$(awk -v r="$GATE_RATIO" 'BEGIN{print (r+0>=0.8)?1:0}')" != "1" ]; then
+    ENV_GATE="FAIL"
+  fi
+  if [ -n "$GATE_RETRANS" ] && [ "$(awk -v p="$GATE_RETRANS" 'BEGIN{print (p+0<=2)?1:0}')" != "1" ]; then
+    ENV_GATE="FAIL"
+  fi
+  if [ "$MAXMIN_BAD" -gt 0 ]; then
+    ENV_GATE="FAIL"
+  fi
+fi
+
+# Rig Validity Gate (V2, issue #1 §2): 三值判定 VALID/INVALID/INCONCLUSIVE, 判据钉死在脚本头
+RIG_VERDICT="SKIP"
+if [ -f "$(dirname "$0")/rig_gate.sh" ]; then
+  bash "$(dirname "$0")/rig_gate.sh" "$OUT" > /dev/null 2>&1
+  [ -f "$OUT/rig_verdict.txt" ] && RIG_VERDICT=$(sed -n 's/^RIG_VERDICT: //p' "$OUT/rig_verdict.txt")
+fi
+
+awk -F, -v out="$OUT" -v env_gate="$ENV_GATE" -v maxmin_bad="$MAXMIN_BAD" \
+    -v gate_ratio="$GATE_RATIO" -v gate_retrans="$GATE_RETRANS" -v rig_verdict="$RIG_VERDICT" \
+    -v warn_total="$WARN_TOTAL_DROP" -v fail_total="$FAIL_TOTAL_DROP" \
     -v warn_p50="$WARN_P50_DROP" -v fail_min="$FAIL_MIN_DROP" \
     -v warn_orphan="$WARN_ORPHAN_GROW" -v fail_psi="$FAIL_PSI_CPU" \
     -v warn_mem="$WARN_MEM_RISE" -v fail_load="$FAIL_LOAD_RISE" '
@@ -135,9 +212,116 @@ END {
   else if (warn_count > 0) final_v = "WARN"
   else final_v = "PASS"
 
+  # 环境门 (fail-fast) + rig verdict 覆盖: INVALID/INCONCLUSIVE 不得计为算法 PASS/FAIL (issue #1)
+  if (env_gate == "FAIL") final_v = "INVALID"
+  if (rig_verdict == "INVALID") final_v = "INVALID"
+  else if (rig_verdict == "INCONCLUSIVE" && final_v != "INVALID") final_v = "INCONCLUSIVE"
+  if (env_gate == "FAIL") {
+    printf "\nENV_GATE: FAIL (minrtt/srtt 中位=%s <0.8 或 伪重传=%s%% >2%% 或 max<min %d 行) — 环境无效, 覆盖 PASS/FAIL/WARN\n", gate_ratio, gate_retrans, maxmin_bad
+  } else if (env_gate == "SKIP") {
+    printf "\nENV_GATE: SKIP (无 ss_samples.log, 旧 run 环境门不适用)\n"
+  } else {
+    printf "\nENV_GATE: OK\n"
+  }
+
   printf "\nFAIL=%d WARN=%d\n", fail_count, warn_count
   printf "VERDICT: %s\n", final_v
 }' "$CSV" > "$OUT/regression.md"
+
+# ============ Bug3 升级块: Theil-Sen 趋势 + 慢性不公平 + iperf3 权威记账 ============
+# 趋势判据: 块中值降采样(≤120点)后 Sen 斜率, |斜率×span| ≥ 5%×中位数 才算趋势
+if [ -d "$OUT/streams" ]; then
+  IPERF_LINE=$(for f in "$OUT"/streams/stream-*.jsonl; do
+    [ -f "$f" ] || continue
+    awk '{v=$1+0; if (v > 0) t += v} END {print t + 0}' "$f"
+  done | awk '
+    { s[NR] = $1; tot += $1 }
+    END {
+      mn = s[1]; for (i = 2; i <= NR; i++) if (s[i] < mn) mn = s[i]
+      printf "total=%.1f min_stream=%.1f min_over_mean=%.3f streams=%d", tot / 1e9, mn / 1e9, mn / (tot / NR), NR
+    }')
+  {
+    echo ""
+    echo "## iperf3 逐流记账 (权威口径 — 退化判定以此为准)"
+    echo ""
+    echo "$IPERF_LINE" | awk -F'[= ]' '
+      {
+        printf "- total=%.1f units  min_stream=%.1f units  min/mean=%.3f  streams=%s\n", $2, $4, $6, $8
+        printf "- ss 点采样列 (total_mbps/min_mbps) 仅为辅助观测\n"
+      }'
+  } >> "$OUT/regression.md"
+fi
+
+awk -F, '
+  NR == 1 { next }
+  { n++; t[n] = $1 + 0; tot[n] = $3 + 0; mn[n] = $4 + 0; act[n] = $7 + 0 }
+  function qsort(A, lo, hi,  i, j, pv, tp) {
+    i = lo; j = hi; pv = A[int((lo + hi) / 2)]
+    while (i <= j) {
+      while (A[i] < pv) i++
+      while (A[j] > pv) j--
+      if (i <= j) { tp = A[i]; A[i] = A[j]; A[j] = tp; i++; j-- }
+    }
+    if (lo < j) qsort(A, lo, j)
+    if (i < hi) qsort(A, i, hi)
+  }
+  function median(A, cnt,  T, i, m) {
+    for (i = 1; i <= cnt; i++) T[i] = A[i]
+    qsort(T, 1, cnt)
+    m = int((cnt + 1) / 2)
+    return (cnt % 2) ? T[m] : (T[m] + T[m+1]) / 2
+  }
+  function sen_slope(Y, cnt,  sl, ns, i, j, N, varr, d, lo, hi) {
+    ns = 0
+    for (i = 1; i <= cnt; i++) for (j = i + 1; j <= cnt; j++)
+      if (Tb[j] > Tb[i]) sl[++ns] = (Y[j] - Y[i]) / (Tb[j] - Tb[i])
+    CI_M = median(sl, ns)
+    N = ns; varr = cnt * (cnt - 1) * (2 * cnt + 5) / 18; d = 1.96 * sqrt(varr)
+    lo = int((N - d) / 2); if (lo < 1) lo = 1
+    hi = int((N + d) / 2) + 1; if (hi > N) hi = N
+    qsort(sl, 1, N)
+    CI_LO = sl[lo]; CI_HI = sl[hi]
+    return CI_M
+  }
+  END {
+    B = int((n + 119) / 120); step = int((n + B - 1) / B)
+    nb = 0
+    for (b = 1; b <= n; b += step) {
+      e = (b + step - 1 < n) ? b + step - 1 : n; c = 0
+      for (i = b; i <= e; i++) { Tt[c+1] = t[i]; A1[c+1] = tot[i]; A2[c+1] = mn[i]; c++ }
+      nb++; Tb[nb] = median(Tt, c); Ytot[nb] = median(A1, c); Ymin[nb] = median(A2, c)
+    }
+    span = t[n] - t[1]
+    med_tot = median(Ytot, nb); med_min = median(Ymin, nb)
+    st = sen_slope(Ytot, nb); clo = CI_LO; chi = CI_HI
+    sm = sen_slope(Ymin, nb); mlo = CI_LO; mhi = CI_HI
+    trend_tot = ((st < 0 ? -st : st) * span >= 0.05 * med_tot) ? "TREND" : "FLAT"
+    trend_min = ((sm < 0 ? -sm : sm) * span >= 0.05 * med_min) ? "TREND" : "FLAT"
+    nr = 0; below = 0
+    for (i = 1; i <= n; i++) {
+      if (act[i] <= 0 || tot[i] <= 0) continue
+      r = mn[i] / (tot[i] / act[i]); R[++nr] = r
+      if (r < 0.3) below++
+    }
+    p50r = (nr > 0) ? median(R, nr) : -1
+    frac30 = (nr > 0) ? below * 100 / nr : -1
+    printf "\n## 趋势与慢性不公平 (Theil-Sen, 块中值降采样 %d→%d 点)\n\n", n, nb
+    printf "- total_mbps: 斜率 %.4g Mbps/s, CI95 [%.4g, %.4g], |Δspan|=%.1f%%中位 → %s\n", st, clo, chi, (st * span * 100 / med_tot), trend_tot
+    printf "- min_mbps:   斜率 %.4g Mbps/s, CI95 [%.4g, %.4g], |Δspan|=%.1f%%中位 → %s\n", sm, mlo, mhi, (sm * span * 100 / med_min), trend_min
+    printf "- 慢性不公平: min/fair p50 = %.3f, min<30%%fair 时间占比 = %.1f%% (fair=total/active)\n", p50r, frac30
+    printf "- 趋势判据: |斜率×观测span| ≥ 5%%×中位数 才判 TREND\n"
+  }
+' "$CSV" >> "$OUT/regression.md"
+
+# rig verdict 明细合流
+if [ -f "$OUT/rig_verdict.txt" ]; then
+  {
+    echo ""
+    echo "## Rig Validity Gate (判据钉死见 scripts/rig_gate.sh 头注释)"
+    echo ""
+    cat "$OUT/rig_verdict.txt"
+  } >> "$OUT/regression.md"
+fi
 
 # 渲染人类可读 summary.md
 SUMMARY="$OUT/summary.md"
@@ -159,9 +343,11 @@ UNSTICK=$(awk -F, 'NR==2{print $21}' "$CSV")
   echo ""
   echo "## 判读指南"
   echo ""
+  echo "- **权威口径**: 退化判定只用 iperf3 服务端逐流记账 (streams/*.jsonl); timeseries 的 ss 点采样列仅辅助观测 (TCG+netem 下 tick 间摆动 20x, run c2v2a0/aG 实证)"
   echo "- **VERDICT: PASS** = 5h 持久运行无显著退化, 放心上生产"
   echo "- **VERDICT: WARN** = 存在轻度退化, 需看具体 metric 决定 (min_mbps 降 = 饿死重现)"
   echo "- **VERDICT: FAIL** = 显著退化, **不能上生产**, 复现你之前\"用久降速\"问题"
+  echo "- **VERDICT: INVALID** = 环境 fail-fast 门未过 (minrtt/srtt<0.8 或 伪重传>2% 或 max<min 数据自检失败) — 环境无效, 数据不可作 PASS/FAIL 依据, 修环境重跑"
   echo ""
   echo "## 重点关注指标"
   echo ""
