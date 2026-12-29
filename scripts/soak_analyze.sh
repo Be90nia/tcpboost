@@ -231,18 +231,27 @@ END {
   # (否则 rig VALID 时 ALGORITHM_VERDICT 被旧口径打成 INVALID, 双口径打架 — run 52475716705 实锤)
   if (rig_verdict == "INVALID") final_v = "INVALID"
   else if (rig_verdict == "INCONCLUSIVE" && final_v != "INVALID") final_v = "INCONCLUSIVE"
+  # F2 (M4 审计): ≤35min run 的首/末 30min 窗重合 → baseline≡current, delta=0 恒等 PASS 空判
+  # (V3/V4 实测 56 tick 全 delta=0)。窗口比较不适用 → SKIP; 退化判定看 perflow CAR/D30 + rig 三值
+  dur_sec = end_epoch - start_epoch
+  win_ok = (dur_sec >= 2100) ? 1 : 0
+  if (!win_ok && final_v != "INVALID" && final_v != "INCONCLUSIVE") {
+    final_v = "SKIP"
+    printf "\n窗口比较不适用: run 时长 %ds < 2100s — 首/末窗重合, 首末窗回归判定已废 (M4 F2); 退化判定以 perflow CAR/D30 + rig 三值为准\n", dur_sec
+  }
   if (env_gate == "FAIL") {
-    printf "\nENV_GATE: FAIL (info only; 权威环境门=rig_gate, 不覆盖 verdict) (旧判据 minrtt/srtt 中位=%s <0.8 或 伪重传=%s%% >2%% 或 max<min %d 行)\n", gate_ratio, gate_retrans, maxmin_bad
+    printf "\nENV_GATE(legacy): FAIL (info only; 权威环境门=rig_gate, 不覆盖 verdict — M4 F16 改名防误读) (旧判据 minrtt/srtt 中位=%s <0.8 或 伪重传=%s%% >2%% 或 max<min %d 行)\n", gate_ratio, gate_retrans, maxmin_bad
   } else if (env_gate == "SKIP") {
-    printf "\nENV_GATE: SKIP (无 ss_samples.log, 旧 run 环境门不适用)\n"
+    printf "\nENV_GATE(legacy): SKIP (无 ss_samples.log, 旧 run 环境门不适用)\n"
   } else {
-    printf "\nENV_GATE: OK\n"
+    printf "\nENV_GATE(legacy): OK\n"
   }
 
   printf "\nFAIL=%d WARN=%d\n", fail_count, warn_count
   # issue #1 三 verdict 并列: Rig (瓶颈形成) / Measurement (采样质量) / Algorithm (控制效果)
   alg_v = final_v
   if (rig_verdict != "VALID" || meas_verdict != "OK") alg_v = "SKIP"
+  if (!win_ok) alg_v = "SKIP"
   if (rig_verdict == "INVALID") rig_out = "INVALID"
   else if (rig_verdict == "INCONCLUSIVE") rig_out = "INCONCLUSIVE"
   else if (rig_verdict == "VALID") rig_out = "VALID"
@@ -258,17 +267,27 @@ END {
 if [ -d "$OUT/streams" ]; then
   IPERF_LINE=$(for f in "$OUT"/streams/stream-*.jsonl; do
     [ -f "$f" ] || continue
-    # 双格式: V3 JSON 行 {"ts":..,"bps":..} (权威 per-flow 时序) / legacy 裸数值行
+    # F16 归一: 时间加权均速 Mbps (Σbps×dur/Σdur) + 观测秒数 — 旧版 Σbps/1e9 是累计量,
+    # 不同时长 run 之间不可比。legacy 裸数值行无 ts/dur, 不入本块 (perflow 有 legacy 注记)
     awk '
-      /^\{/ { if (match($0, /"bps":[0-9.eE+-]+/)) { v = substr($0, RSTART+6, RLENGTH-6) + 0; if (v > 0) t += v } ; next }
-      { v = $1 + 0; if (v > 0) t += v }
-      END { print t + 0 }
+      /^\{/ {
+        ts = ""; ss = ""; ee = ""; bv = ""
+        if (match($0, /"ts":[0-9.]+/)) ts = substr($0, RSTART + 5, RLENGTH - 5)
+        if (match($0, /"s":[0-9.]+/))  ss = substr($0, RSTART + 4, RLENGTH - 4)
+        if (match($0, /"e":[0-9.]+/))  ee = substr($0, RSTART + 4, RLENGTH - 4)
+        if (match($0, /"bps":[0-9.eE+-]+/)) bv = substr($0, RSTART + 6, RLENGTH - 6)
+        if (ts == "" || bv == "") next
+        d = ee - ss; if (d <= 0) d = 1
+        ws += bv * d; ds += d
+      }
+      END { if (ds > 0) printf "%.0f %.1f", ws / ds, ds }
     ' "$f"
   done | awk '
-    { s[NR] = $1; tot += $1 }
+    { s[NR] = $1; sp[NR] = $2; tot += $1 }
     END {
+      if (NR == 0) { print "streams=0"; exit }
       mn = s[1]; for (i = 2; i <= NR; i++) if (s[i] < mn) mn = s[i]
-      printf "total=%.1f min_stream=%.1f min_over_mean=%.3f streams=%d", tot / 1e9, mn / 1e9, mn / (tot / NR), NR
+      printf "total=%.1f min_stream=%.1f min_over_mean=%.3f streams=%d span_s=%.0f", tot / 1e6, mn / 1e6, mn / (tot / NR), NR, sp[1]
     }')
   {
     echo ""
@@ -276,7 +295,7 @@ if [ -d "$OUT/streams" ]; then
     echo ""
     echo "$IPERF_LINE" | awk -F'[= ]' '
       {
-        printf "- total=%.1f units  min_stream=%.1f units  min/mean=%.3f  streams=%s\n", $2, $4, $6, $8
+        printf "- total=%.1f Mbps  min_stream=%.1f Mbps  min/mean=%.3f  streams=%s  (时间加权均速, F16 归一)\n", $2, $4, $6, $8
         printf "- ss 点采样列 (total_mbps/min_mbps) 仅为辅助观测\n"
       }'
   } >> "$OUT/regression.md"
@@ -321,25 +340,23 @@ awk -F, '
       for (i = b; i <= e; i++) { Tt[c+1] = t[i]; A1[c+1] = tot[i]; A2[c+1] = mn[i]; c++ }
       nb++; Tb[nb] = median(Tt, c); Ytot[nb] = median(A1, c); Ymin[nb] = median(A2, c)
     }
+    printf "\n## 趋势 (Theil-Sen, 块中值降采样 %d→%d 点)\n\n", n, nb
+    if (nb < 2) {
+      printf "- INSUFFICIENT_SAMPLES: 降采样后 %d 点 (<2), 斜率不可估 — 不出趋势结论 (M4 F5: 旧版对 n<120 退化为 1 块, 恒斜率 0/CI[0,0]/FLAT)\n", nb
+      printf "- 慢性不公平口径: 以 perflow D30/Jain 为准 (ss min_mbps 含空闲控制 socket, 假警源 — M4 F3)\n"
+      exit
+    }
     span = t[n] - t[1]
     med_tot = median(Ytot, nb); med_min = median(Ymin, nb)
     st = sen_slope(Ytot, nb); clo = CI_LO; chi = CI_HI
     sm = sen_slope(Ymin, nb); mlo = CI_LO; mhi = CI_HI
-    trend_tot = ((st < 0 ? -st : st) * span >= 0.05 * med_tot) ? "TREND" : "FLAT"
-    trend_min = ((sm < 0 ? -sm : sm) * span >= 0.05 * med_min) ? "TREND" : "FLAT"
-    nr = 0; below = 0
-    for (i = 1; i <= n; i++) {
-      if (act[i] <= 0 || tot[i] <= 0) continue
-      r = mn[i] / (tot[i] / act[i]); R[++nr] = r
-      if (r < 0.3) below++
-    }
-    p50r = (nr > 0) ? median(R, nr) : -1
-    frac30 = (nr > 0) ? below * 100 / nr : -1
-    printf "\n## 趋势与慢性不公平 (Theil-Sen, 块中值降采样 %d→%d 点)\n\n", n, nb
+    # F5: TREND 需幅值过阈且 CI95 排除 0 (旧版只看幅值; CI 含 0 = 方向未定)
+    trend_tot = ((clo > 0 || chi < 0) && (st < 0 ? -st : st) * span >= 0.05 * med_tot) ? "TREND" : ((clo <= 0 && 0 <= chi) ? "UNDETERMINED(CI含0)" : "FLAT")
+    trend_min = ((mlo > 0 || mhi < 0) && (sm < 0 ? -sm : sm) * span >= 0.05 * med_min) ? "TREND" : ((mlo <= 0 && 0 <= mhi) ? "UNDETERMINED(CI含0)" : "FLAT")
     printf "- total_mbps: 斜率 %.4g Mbps/s, CI95 [%.4g, %.4g], |Δspan|=%.1f%%中位 → %s\n", st, clo, chi, (st * span * 100 / med_tot), trend_tot
     printf "- min_mbps:   斜率 %.4g Mbps/s, CI95 [%.4g, %.4g], |Δspan|=%.1f%%中位 → %s\n", sm, mlo, mhi, (sm * span * 100 / med_min), trend_min
-    printf "- 慢性不公平: min/fair p50 = %.3f, min<30%%fair 时间占比 = %.1f%% (fair=total/active)\n", p50r, frac30
-    printf "- 趋势判据: |斜率×观测span| ≥ 5%%×中位数 才判 TREND\n"
+    printf "- 慢性不公平口径: 以 perflow D30/Jain 为准 (ss min_mbps 含 8 空闲控制 socket, 假警源 — M4 F3)\n"
+    printf "- 趋势判据: |斜率×观测span| ≥ 5%%×中位数 且 CI95 排除 0 才判 TREND\n"
   }
 ' "$CSV" >> "$OUT/regression.md"
 
@@ -388,7 +405,8 @@ UNSTICK=$(awk -F, 'NR==2{print $21}' "$CSV")
   echo "## 判读指南"
   echo ""
   echo "- **权威口径**: 退化判定只用 iperf3 服务端逐流记账 (streams/*.jsonl); timeseries 的 ss 点采样列仅辅助观测 (TCG+netem 下 tick 间摆动 20x, run c2v2a0/aG 实证)"
-  echo "- **VERDICT: PASS** = 5h 持久运行无显著退化, 放心上生产"
+  echo "- **VERDICT: PASS** = 5h 持久运行无显著退化, 放心上生产 (≥35min run 首末窗比较)"
+  echo "- **VERDICT: SKIP** = 窗口比较不适用 (≤35min cell 首末窗重合, M4 F2) — 退化判定以 perflow CAR/D30 + rig 三值为准"
   echo "- **VERDICT: WARN** = 存在轻度退化, 需看具体 metric 决定 (min_mbps 降 = 饿死重现)"
   echo "- **VERDICT: FAIL** = 显著退化, **不能上生产**, 复现你之前\"用久降速\"问题"
   echo "- **VERDICT: INVALID** = 环境 fail-fast 门未过 (minrtt/srtt<0.8 或 伪重传>2% 或 max<min 数据自检失败) — 环境无效, 数据不可作 PASS/FAIL 依据, 修环境重跑"
@@ -397,7 +415,7 @@ UNSTICK=$(awk -F, 'NR==2{print $21}' "$CSV")
   echo ""
   echo "| 指标 | 含义 | FAIL 含义 |"
   echo "|---|---|---|"
-  echo "| min_mbps | 最慢流速率 | 流饿死重现 (本次补丁的对症问题) |"
+  echo "| min_mbps | 最慢 socket 速率 (含 8 个空闲控制 socket, 辅助观测) | 数值被控制 socket 污染, 不可直接判饿死; 以 perflow D30/Jain 为准 (M4 F3) |"
   echo "| total_mbps | 8 流总吞吐 | 整体性能下降 |"
   echo "| tcp_orphan | 未挂载的 socket | fd 泄漏 (用户态/内核态) |"
   echo "| psi.cpu_some | CPU 压力 | 内核/进程在争 CPU (可能软锁/自旋) |"

@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       beta:
-        description: 'bbr beta (BBR_UNIT=256; 76=30%, 64=25%)'
+        description: 'bbr beta (BBR_UNIT=256; 76=30%=模块默认, 64=25%) — F1 修复后真实写进内核 (此前从未生效, 实际恒 76)'
         required: true
-        default: '64'
+        default: '76'
       label:
         description: 'artifact 标签 (baseline/c1)'
         required: true
@@ -36,7 +36,7 @@ on:
         required: false
         default: '8'
       min_pacing_rate:
-        description: 'pacing floor bytes/s (探针固定 0)'
+        description: 'pacing floor bytes/s (探针固定 0) — F1 修复后真实写进内核 (此前从未生效)'
         required: false
         default: '0'
       c2_mode:
@@ -81,6 +81,14 @@ on:
         default: ''
       params:
         description: 'V5 runtime module_param 覆盖: "loss_thresh=5;mlfq_loss_rounds=8" (空=默认; 写 /sys/module/tcp_bbrplusv3/parameters/ 并 dump 到 runtime_params.txt)'
+        required: false
+        default: ''
+      event_probe:
+        description: '事件级仪器 (M4-P0 可行性, record-only): 1=挂 kprobe bbr_start_bw_probe_{up,down,refill} → probe_events.jsonl'
+        required: false
+        default: '0'
+      event_iperf_interval:
+        description: 'iperf3 -i 逐流采样间隔秒 (空=默认 1s; 事件 cell 传 0.2~0.5)'
         required: false
         default: ''
 
@@ -179,6 +187,8 @@ jobs:
              WEAK_DELAY_SEC='${{ inputs.weak_delay_sec }}' \
              WEAK_LIM_MBIT='${{ inputs.weak_lim_mbit }}' \
              RUNTIME_PARAMS='${{ inputs.params }}' \
+             EVENT_PROBE='${{ inputs.event_probe }}' \
+             EVENT_IPERF_INTERVAL='${{ inputs.event_iperf_interval }}' \
              /bin/bash $GITHUB_WORKSPACE/scripts/soak_test_5h.sh"
 
       - name: Upload soak artifacts

@@ -68,7 +68,10 @@ def series_stats(recs, rref, dur_hint):
     total = sum(d for _, d, _ in pts)
     mean_r = sum(r * d for _, d, r in pts) / total
     car = sum(max(0.0, rref - r) * d for _, d, r in steady) / (rref * span)
-    below = [(ts, d) for ts, d, r in pts if r < D30_THRESHOLD * rref]
+    # F4 (M4): D30/collapse/恢复 与 CAR 同套稳态窗 (prereg §2 稳态窗口径 — 旧版用全程 pts
+    # 含启动瞬态, V3 实测 D30 虚高 ~2x / collapse 4→2)。分母 span 维持全程 (F18 分母口径已登记,
+    # 本修复不动它); coverage 也维持全程口径 (prereg §5)
+    below = [(ts, d) for ts, d, r in steady if r < D30_THRESHOLD * rref]
     d30 = sum(d for _, d in below) / span
     # collapse 连续段 (相邻区间时间连续性: 间隔 ≤ dur_hint×2 视为连续)
     runs, cur = [], []
@@ -88,7 +91,7 @@ def series_stats(recs, rref, dur_hint):
     recoveries, recollapses, rec_times = 0, 0, []
     for r in runs:
         end = r[-1][0] + r[-1][1]
-        post = [(ts, d, rt) for ts, d, rt in pts if ts >= end]
+        post = [(ts, d, rt) for ts, d, rt in steady if ts >= end]
         rec = next(((ts, rt) for ts, d, rt in post if rt >= RECOVERY_RATIO * rref), None)
         if rec is None:
             continue
@@ -178,18 +181,23 @@ def main():
         min_shares.append(min(sh.values()))
         vals = list(d.values())
         jains.append(sum(vals) ** 2 / (len(vals) * sum(v * v for v in vals)))
+    # F7 (M4/prereg §5): coverage<50% 的流从 mean/worst 聚合剔除 (旧版只标注不剔除)
+    valid = {k: p for k, p in per.items() if p["coverage"] >= VALID_COVERAGE_MIN}
+    excluded = sorted(k for k in per if k not in valid)
     res = {
         "r_ref_acc_mbps": rref, "r_ref_provisional": prov,
-        "flows": n, "per_flow": per,
+        "flows": n, "flows_valid": len(valid),
+        "flows_excluded_coverage": excluded,
+        "per_flow": per,
         "jain_mean": round(statistics.mean(jains), 4) if jains else None,
         "jain_min": round(min(jains), 4) if jains else None,
         "min_share_mean": round(statistics.mean(min_shares), 4) if min_shares else None,
         "min_share_p05": round(sorted(min_shares)[max(0, int(len(min_shares) * 0.05))], 4)
                          if min_shares else None,
-        "car_mean": round(statistics.mean([p["car"] for p in per.values()]), 4) if per else None,
-        "car_worst": round(max([p["car"] for p in per.values()]), 4) if per else None,
-        "d30_mean": round(statistics.mean([p["d30"] for p in per.values()]), 4) if per else None,
-        "d30_worst": round(max([p["d30"] for p in per.values()]), 4) if per else None,
+        "car_mean": round(statistics.mean([p["car"] for p in valid.values()]), 4) if valid else None,
+        "car_worst": round(max([p["car"] for p in valid.values()]), 4) if valid else None,
+        "d30_mean": round(statistics.mean([p["d30"] for p in valid.values()]), 4) if valid else None,
+        "d30_worst": round(max([p["d30"] for p in valid.values()]), 4) if valid else None,
     }
     Path(out_dir / "perflow.json").write_text(json.dumps(res, ensure_ascii=False, indent=1))
     print(f"- R_ref_acc = {rref} Mbps ({'provisional S0 本 run 稳态中位数 — record-only' if prov else '预注册冻结值'})")
@@ -200,6 +208,8 @@ def main():
         print(f"  {k}: mean={p['mean_mbps']}Mbps CAR={p['car']} D30={p['d30']} "
               f"collapse={p['collapse_count']}({p['longest_collapse_s']}s) "
               f"恢复={p['recoveries']} 再塌={p['recollapse']}{insuff}")
+    if excluded:
+        print(f"- [F7] coverage<50% 剔除出 mean/worst 聚合: {', '.join(excluded)}")
     print(f"- 公平: Jain 均值 {res['jain_mean']} / 最差 {res['jain_min']}, "
           f"min 份额均值 {res['min_share_mean']}, p05 {res['min_share_p05']}")
     if legacy_all or any(v is None for v in streams.values()):

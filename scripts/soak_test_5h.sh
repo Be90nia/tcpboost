@@ -46,6 +46,16 @@ JITTER_PCT="${JITTER_PCT:-0}"
 # Rig 瓶颈元素 (V2, PM 批准): tbf 管速率, netem 只管 delay/loss — 挂 netem 子级
 # (被测路径之外), yve 先例: tbf 校准瓶颈精度好于 netem rate; 空=off
 TBF_RATE="${TBF_RATE:-}"
+# F1 (M4 审计): workflow 导出 BETA/MIN_PACING_RATE 此前无消费点 (beta=64 从未落到内核,
+# 实际一直=模块默认 76); 现真实写进模块参数 (空=跳过), 臂标签自此与内核实态一致
+BETA="${BETA:-}"
+MIN_PACING_RATE="${MIN_PACING_RATE:-}"
+# 事件级仪器 (V5 可行性, record-only — 不改算法): 1=挂 kprobe 采集 probe 事件;
+# iperf3 -i 逐流采样间隔秒 (空=默认 1s; 事件 cell 传 0.2~0.5)
+EVENT_PROBE="${EVENT_PROBE:-0}"
+EVENT_IPERF_INTERVAL="${EVENT_IPERF_INTERVAL:-}"
+# F13 (M4 审计): provenance — git sha 落 flow_meta + runtime_params.txt
+GIT_SHA="$(git -C "$(dirname "$0")/.." rev-parse HEAD 2>/dev/null || echo unknown)"
 
 ts="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT="$LOG_ROOT/$ts"
@@ -73,6 +83,21 @@ if [ -d "$PD" ]; then
     echo "$C2_EARLY_PROBE" > "$PD/c2_early_probe" 2>/dev/null && \
       echo "[$(date -Iseconds)] c2_early_probe=$(cat "$PD/c2_early_probe" 2>/dev/null)"
   fi
+  # F1: beta (BBR_UNIT) 与 min_pacing_rate (bytes/s) — 写失败/回读不符 FATAL (臂标签失真比中断更贵)
+  if [ -n "$BETA" ]; then
+    [ -f "$PD/beta" ] || { echo "FATAL: 内核无 beta 参数 — BETA=$BETA 无法应用 (臂标签将失真)"; exit 1; }
+    printf '%s\n' "$BETA" > "$PD/beta" || { echo "FATAL: 写 beta=$BETA 失败"; exit 1; }
+    got=$(cat "$PD/beta" 2>/dev/null)
+    [ "$got" = "$BETA" ] || { echo "FATAL: beta 回读 '$got' != '$BETA'"; exit 1; }
+    echo "[$(date -Iseconds)] beta=$got (F1 修复后首次真实落内核)"
+  fi
+  if [ -n "$MIN_PACING_RATE" ]; then
+    [ -f "$PD/min_pacing_rate" ] || { echo "FATAL: 内核无 min_pacing_rate 参数 — MIN_PACING_RATE=$MIN_PACING_RATE 无法应用"; exit 1; }
+    printf '%s\n' "$MIN_PACING_RATE" > "$PD/min_pacing_rate" || { echo "FATAL: 写 min_pacing_rate=$MIN_PACING_RATE 失败"; exit 1; }
+    got=$(cat "$PD/min_pacing_rate" 2>/dev/null)
+    [ "$got" = "$MIN_PACING_RATE" ] || { echo "FATAL: min_pacing_rate 回读 '$got' != '$MIN_PACING_RATE'"; exit 1; }
+    echo "[$(date -Iseconds)] min_pacing_rate=$got"
+  fi
 fi
 # V5 runtime 常数覆盖 (单因素): 先写后回读, 不匹配/未知参数/模块缺失一律 FATAL
 if [ -n "$RUNTIME_PARAMS" ]; then
@@ -90,9 +115,14 @@ if [ -n "$RUNTIME_PARAMS" ]; then
 fi
 # 全量 dump 当前生效参数 (V5 step0 / 审计; 含 profile 展开后的实际值)
 if [ -d "$PD" ]; then
+  printf 'git_sha=%s\n' "$GIT_SHA" > "$OUT/runtime_params.txt"
   for f in "$PD"/*; do
     [ -f "$f" ] && printf '%s=%s\n' "$(basename "$f")" "$(cat "$f" 2>/dev/null)"
-  done > "$OUT/runtime_params.txt"
+  done >> "$OUT/runtime_params.txt"
+fi
+# 事件级仪器: kprobe 挂 bbr_start_bw_probe_{up,down,refill} (record-only; 挂不上 = FATAL 不静默降级)
+if [ "$EVENT_PROBE" = "1" ]; then
+  bash "$(dirname "$0")/event_probe.sh" start "$OUT" || { echo "FATAL: 事件探针启动失败 (可行性未验证)"; exit 1; }
 fi
 
 # ============ 启 netem ============
@@ -107,6 +137,9 @@ analyzer_done=0
 run_analyzer() {
   [ "$analyzer_done" = 1 ] && return 0
   analyzer_done=1
+  if [ "$EVENT_PROBE" = "1" ]; then
+    bash "$(dirname "$0")/event_probe.sh" stop "$OUT" || echo "[$(date -Iseconds)] WARN: event_probe stop 失败 (raw trace 留存 artifact)"
+  fi
   [ -s "$OUT/timeseries.csv" ] || return 0   # 启动期 FATAL: 无数据可析
   salvage_streams   # V3: 收尾时被杀 watcher 的 raw JSON 补齐进 streams/*.jsonl (定义见下)
   local analyze
@@ -158,8 +191,8 @@ tc -s qdisc show dev "$IFACE" >> "$OUT/netem_config.txt" 2>/dev/null
 # BASE_RTT_MS: rig 基准 RTT = netem 单向 delay × 2 (lo 上 dst=src=127.0.0.1, 双向都过整形带) —
 # rig_gate 的 jitter 门 (minrtt/BASE ≥0.8) 以此为分母, 不用 srtt (真瓶颈 srtt 含排队, 物理必然 >minrtt)
 if [ "$IFACE" = "lo" ]; then BASE_RTT_MS=$((DELAY_MS * 2)); else BASE_RTT_MS="$DELAY_MS"; fi
-printf 'IFACE=%s DELAY_MS=%s BASE_RTT_MS=%s JITTER_PCT=%s LOSS=%s TBF_RATE=%s NSTREAMS=%s APP_LIM_MBIT=%s STREAM_ROTATE_SEC=%s CC=%s STAGGER_SEC=%s WEAK_STREAMS=%s WEAK_DELAY_SEC=%s WEAK_LIM_MBIT=%s RUNTIME_PARAMS=%s started_epoch=%s\n' \
-  "$IFACE" "$DELAY_MS" "$BASE_RTT_MS" "$JITTER_PCT" "$LOSS" "${TBF_RATE:-off}" "$NSTREAMS" "${APP_LIM_MBIT:-0}" "$STREAM_ROTATE_SEC" "$CC" "$STAGGER_SEC" "$WEAK_STREAMS" "$WEAK_DELAY_SEC" "${WEAK_LIM_MBIT:-0}" "${RUNTIME_PARAMS:-default}" "$(date +%s)" \
+printf 'IFACE=%s DELAY_MS=%s BASE_RTT_MS=%s JITTER_PCT=%s LOSS=%s TBF_RATE=%s NSTREAMS=%s APP_LIM_MBIT=%s STREAM_ROTATE_SEC=%s CC=%s STAGGER_SEC=%s WEAK_STREAMS=%s WEAK_DELAY_SEC=%s WEAK_LIM_MBIT=%s RUNTIME_PARAMS=%s BETA=%s MIN_PACING_RATE=%s git_sha=%s started_epoch=%s\n' \
+  "$IFACE" "$DELAY_MS" "$BASE_RTT_MS" "$JITTER_PCT" "$LOSS" "${TBF_RATE:-off}" "$NSTREAMS" "${APP_LIM_MBIT:-0}" "$STREAM_ROTATE_SEC" "$CC" "$STAGGER_SEC" "$WEAK_STREAMS" "$WEAK_DELAY_SEC" "${WEAK_LIM_MBIT:-0}" "${RUNTIME_PARAMS:-default}" "${BETA:-unset}" "${MIN_PACING_RATE:-unset}" "$GIT_SHA" "$(date +%s)" \
   > "$OUT/flow_meta.txt"
 
 # ============ 启 iperf3 server (每流独立端口) ============
@@ -239,6 +272,9 @@ stream_watcher() {
   local lim_mbit="$APP_LIM_MBIT"
   local delay=0
   local smax
+  # 事件 cell 逐流采样开关 (EVENT_IPERF_INTERVAL 空 = iperf3 默认 1s)
+  local -a iv_args=()
+  [ -n "$EVENT_IPERF_INTERVAL" ] && iv_args=(-i "$EVENT_IPERF_INTERVAL")
   if [ "$WEAK_STREAMS" -gt 0 ] && [ "$idx" -gt $(( NSTREAMS - WEAK_STREAMS )) ]; then
     lim_mbit="$WEAK_LIM_MBIT"
     delay=$(( delay + WEAK_DELAY_SEC ))
@@ -253,7 +289,7 @@ stream_watcher() {
   [ -n "$lim_mbit" ] && lim_args=(-b "${lim_mbit}M")
   # app-limited 形态: 先贪心热身 (exit STARTUP + max_bw 定标), 再进限速循环
   if [ -n "$lim_mbit" ]; then
-    iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$GREEDY_WARMUP_SEC" -J 2>/dev/null \
+    iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$GREEDY_WARMUP_SEC" -J "${iv_args[@]}" 2>/dev/null \
       | grep -oE '"bits_per_second":[[:space:]]*[0-9.]+' | grep -oE '[0-9.]+$' \
       >> "$log" || true
     echo "0" >> "$log"
@@ -265,14 +301,14 @@ stream_watcher() {
     # jq 缺席时回退 legacy 裸值行 (c2gate_parse/perflow_analysis 双格式兼容)
     # 原始 JSON 落盘 → jq 提取; jq 输出空 (schema 不认识) 时保留原始 JSON 进 artifact 自证
     rawf="$OUT/raw-$idx-$t0.json"
-    iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$STREAM_ROTATE_SEC" "${lim_args[@]}" -J > "$rawf" 2>/dev/null || true
+    iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$STREAM_ROTATE_SEC" "${lim_args[@]}" "${iv_args[@]}" -J > "$rawf" 2>/dev/null || true
     rot_out=$(extract_stream_json "$rawf" "$t0") || rot_out=""
     if [ -n "$rot_out" ]; then
       printf '%s\n' "$rot_out" >> "$log"
       rm -f "$rawf"
     else
       mv "$rawf" "$OUT/raw-debug-$idx-$t0.json" 2>/dev/null || true
-      iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$STREAM_ROTATE_SEC" "${lim_args[@]}" -J 2>/dev/null \
+      iperf3 -c 127.0.0.1 -p "$((IPERF_PORT + idx))" -t "$STREAM_ROTATE_SEC" "${lim_args[@]}" "${iv_args[@]}" -J 2>/dev/null \
         | grep -oE '"bits_per_second":[[:space:]]*[0-9.]+' | grep -oE '[0-9.]+$' \
         >> "$log" || true
     fi
@@ -291,7 +327,8 @@ echo "[$(date -Iseconds)] 启动 $NSTREAMS 个流 watcher, pids=${STREAM_PIDS[*]
 
 # ============ 采样器 ============
 CSV="$OUT/timeseries.csv"
-echo "epoch,wall,total_mbps,min_mbps,p50_mbps,max_mbps,active_streams,tcp_estab,tcp_timewait,tcp_inuse,sockstat_orphan,conntrack_used,psicpu_some,psimem_some,psiio_some,load1,load5,load15,cpu_pct,mem_used_pct,unstick" > "$CSV"
+# mean_mbps = Σ/n 均值 (M4 F10 正名: 旧列名 p50_mbps 名实不符, 从未是中位数)
+echo "epoch,wall,total_mbps,min_mbps,mean_mbps,max_mbps,active_streams,tcp_estab,tcp_timewait,tcp_inuse,sockstat_orphan,conntrack_used,psicpu_some,psimem_some,psiio_some,load1,load5,load15,cpu_pct,mem_used_pct,unstick" > "$CSV"
 SAMPLES="$OUT/samples.jsonl"
 echo '{"epoch":0}' > "$SAMPLES"
 echo '{"epoch":0}' > "$OUT/memory.jsonl"
@@ -318,7 +355,8 @@ sample_streams() {
   ss -tin state established "$filt" 2>/dev/null | awk '
     /delivery_rate/ {
       for (i=1;i<=NF;i++) {
-        if ($i == "delivery_rate") { r=$(i+1); sub(/bps,?/,"",r); r=r+0; if (r ~ /Mbps$/) { sub(/Mbps/,"",r); r*=1e6 } else if (r ~ /Kbps$/) { sub(/Kbps/,"",r); r*=1e3 } else if (r ~ /Gbps$/) { sub(/Gbps/,"",r); r*=1e9 } rates[++n]=r }
+        # M4 F9: ss 现恒输出原始 bps, 数值化后的单位分支永假 = 死代码已删 (格式变更由 rig max<min 自检兜底)
+        if ($i == "delivery_rate") { r = $(i+1); sub(/bps,?/, "", r); rates[++n] = r + 0 }
       }
     }
     END { printf "%d %d %d %d %d\n", n, (n>0?min(rates):0), (n>0?max(rates):0), sum(rates), (n>0?int(sum(rates)/n):0) }
@@ -404,12 +442,12 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   done
 
   # 流数据: 活跃数/总bps/最小/最大/平均 (Mbps)
-  read -r active minbps maxbps sumbps p50bps <<<"$(sample_streams)"
+  read -r active minbps maxbps sumbps meanbps <<<"$(sample_streams)"
   ss_snapshot
   total_mbps=$(echo "scale=2; ${sumbps:-0} / 1000000" | bc 2>/dev/null || echo 0)
   min_mbps=$(echo "scale=2; ${minbps:-0} / 1000000" | bc 2>/dev/null || echo 0)
   max_mbps=$(echo "scale=2; ${maxbps:-0} / 1000000" | bc 2>/dev/null || echo 0)
-  p50_mbps=$(echo "scale=2; ${p50bps:-0} / 1000000" | bc 2>/dev/null || echo 0)
+  mean_mbps=$(echo "scale=2; ${meanbps:-0} / 1000000" | bc 2>/dev/null || echo 0)
 
   # sockstat: /proc/net/sockstat 的 TCP 行是 "标签 值" 交替 (TCP: inuse N orphan N tw N
   # alloc N mem N), 固定列位会抓到标签字符串; estab 全局数从 /proc/net/tcp{,6} state==01 计数
@@ -439,15 +477,15 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     mem_snapshot "$iperf3_pid" >> "$OUT/memory.jsonl"
     # 落 JSONL (详细)
     snap_json=$(cat <<EOF
-{"epoch":$now,"wall":"$wall","active":$active,"total_mbps":$total_mbps,"min_mbps":$min_mbps,"max_mbps":$max_mbps,"p50_mbps":$p50_mbps,"tcp_estab":${ss_estab:-0},"tcp_tw":${ss_tw:-0},"tcp_inuse":${ss_inuse:-0},"orphan":${ss_orphan:-0},"conntrack":$ct_used,"psicpu":$psicpu,"psimem":$psimem,"psiio":$psiio,"load1":$load1,"cpu_pct":$cpu,"mem_pct":$mem,"unstick":$UNSTICK,"tcp_rcv_ssthresh_unstick":$UNSTICK}
+{"epoch":$now,"wall":"$wall","active":$active,"total_mbps":$total_mbps,"min_mbps":$min_mbps,"max_mbps":$max_mbps,"mean_mbps":$mean_mbps,"tcp_estab":${ss_estab:-0},"tcp_tw":${ss_tw:-0},"tcp_inuse":${ss_inuse:-0},"orphan":${ss_orphan:-0},"conntrack":$ct_used,"psicpu":$psicpu,"psimem":$psimem,"psiio":$psiio,"load1":$load1,"cpu_pct":$cpu,"mem_pct":$mem,"unstick":$UNSTICK,"tcp_rcv_ssthresh_unstick":$UNSTICK}
 EOF
 )
     echo "$snap_json" >> "$SAMPLES"
-    echo "[$wall] SNAPSHOT: total=${total_mbps}Mbps p50=${p50_mbps}Mbps min=${min_mbps}Mbps active=$active estab=${ss_estab} cpu=${cpu}% mem=${mem}% psi.cpu=$psicpu"
+    echo "[$wall] SNAPSHOT: total=${total_mbps}Mbps mean=${mean_mbps}Mbps min=${min_mbps}Mbps active=$active estab=${ss_estab} cpu=${cpu}% mem=${mem}% psi.cpu=$psicpu"
   fi
 
   # 始终落 CSV (30s 粒度)
-  echo "$now,$wall,$total_mbps,$min_mbps,$p50_mbps,$max_mbps,$active,${ss_estab:-0},${ss_tw:-0},${ss_inuse:-0},${ss_orphan:-0},$ct_used,$psicpu,$psimem,$psiio,$load1,$load5,$load15,$cpu,$mem,$UNSTICK" >> "$CSV"
+  echo "$now,$wall,$total_mbps,$min_mbps,$mean_mbps,$max_mbps,$active,${ss_estab:-0},${ss_tw:-0},${ss_inuse:-0},${ss_orphan:-0},$ct_used,$psicpu,$psimem,$psiio,$load1,$load5,$load15,$cpu,$mem,$UNSTICK" >> "$CSV"
 
   sleep "$SAMPLE_INTERVAL"
 done

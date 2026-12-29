@@ -28,6 +28,16 @@
 # —— formed 主证据修正 (PM 终审③): 贴顶比 p50_total/capacity_est >= 0.85 为主证据
 #    (capacity=tbf 上限, 贴顶 = 瓶颈吸收全部需求), capacity≈tbf 为辅助证据; 原 app-share 代理
 #    与 TCG CPU 墙冲突 (贪心流在 TCG 上结构性 app-limited), 降为观测字段。
+# —— R2 修订 2026-12-30 (PM 批准口径; 修订原因 = M4 复查 Q3, docs/reviews/v4-review-m4.md §3;
+#    判据全文见 docs/prereg-r2-rig-gate.md, 跑前冻结):
+#    ① formed 主证据改 iperf3 记账权威口径: TBF_RATE 配置时 p50_iperf >= 0.9×TBF_RATE。
+#      依据: ss delivery_rate 瞬时和的 p90 是采样噪声上尾 (>tbf 400 达 27%), 单次 55 样本的
+#      尾统计量抖动即可翻门 (V4 C-weak formed=0 即此); 而 iperf 权威 p50 三 cell 392-396
+#      = tbf 的 98-99% 逐字一致。ss 口径降级辅助观测。
+#    ② 超额重传阈 2.0% → 2.5%: V4 三合格 cell 实测 1.86/1.58/2.04 (mean 1.83, 样本 SD 0.232,
+#      mean+3SD ≈ 2.52 → 2.5); 旧阈坐分布均值上方 ~0.7σ, 约 1/4 合格 cell 随机 INVALID。
+#    适用: 本冻结之后的 run; 已出 verdict (V1-V4) 不回溯改判。
+#      硬条款不变: INVALID/INCONCLUSIVE 的 run 不得计为算法 PASS/FAIL。
 # 瓶颈形成:   capacity_est = tick total 的 p90 (持续天花板);
 #             demand = 流数×每流需求 (未限=无上界, 恒 >= 1.1x);
 #             formed = p50(total) >= 0.8*capacity_est 且 demand/1.1 >= capacity_est
@@ -51,13 +61,17 @@ NETEM="$OUT/netem_config.txt"
 RIG_OUT="$OUT/rig_verdict.txt"
 
 MINRTT_SRTT_MIN=0.8
-SPURIOUS_MAX_PCT=2.0
-PACING_BINDING_MIN_PCT=50
+SPURIOUS_MAX_PCT=2.5   # R2: 2.0→2.5 (M4 复查 Q3: V4 三 cell mean 1.83 + 3SD≈2.5)
 COVERAGE_MIN_PCT=90
+# PACING_BINDING_MIN_PCT 已删: binding 自 PM 终审②降为观测指标, 不作门 (F8: 未用常量清除)
 
 parse_errors=0
 INVALID=""
-R=""
+# eval 注入变量预声明 (shellcheck SC2154: awk 输出经 eval 赋值, 静态分析不可见)
+badmaxmin=0; ticks=0; p50_total=0; p90_total=0; p50_active=0
+minrtt_med=-1; ratio_med=-1; spurious_pct=-1; pacing_bind_pct=-1
+app_lim_pct=-1; cwnd_lim_pct=-1; probing_pct=-1; ss_ticks=0
+iperf_p50=-1; iperf_p90=-1; iperf_buckets=0
 
 # ---- CSV: tick 数 / max>=min 自检 / 瓶颈形成 ----
 csv_stats=$(awk -F, '
@@ -122,12 +136,13 @@ if [ -f "$SS" ] && [ -s "$SS" ]; then
       if (!(cur in ba1)) ba1[cur] = ba
       baN[cur] = ba; rtN[cur] = rtot; soN[cur] = so
       if (srtt > 0 && minrtt > 0) { rat[cur] = rat[cur] " " (minrtt / srtt); if (minrtt > 0) mr[++nmr] = minrtt }
-      # 分类 (冻结 socket 事后排除, 这里全收; probing 单独归类 — PM 仲裁 R3)
-      n_all++
-      if (al) n_app++
-      else if (pg >= 1.2) n_probe++
-      else if (ua >= 0 && cwnd > 0 && ua >= 0.95 * cwnd) n_cwnd++
-      else if (dr > 0 && pr > 0 && pr <= 1.2 * dr) n_bind++
+      # 分类 (F11: 逐 socket 累计, 冻结 socket 在 END 聚合时排除 — 旧版全局计数把 8 个空闲
+      # 控制 socket 计进分母, app_limited_pct 等被稀释 ~2x; probing 单独归类 — PM 仲裁 R3)
+      ca[cur]++
+      if (al) cap[cur]++
+      else if (pg >= 1.2) cpr[cur]++
+      else if (ua >= 0 && cwnd > 0 && ua >= 0.95 * cwnd) ccw[cur]++
+      else if (dr > 0 && pr > 0 && pr <= 1.2 * dr) cbd[cur]++
       last_epoch = epoch
     }
     /^[^ \t]/ {
@@ -146,10 +161,12 @@ if [ -f "$SS" ] && [ -s "$SS" ]; then
       next
     }
     END {
-      nr = 0; rtsum = 0; sosum = 0
+      nr = 0; rtsum = 0; sosum = 0; n_all = 0; n_app = 0; n_probe = 0; n_cwnd = 0; n_bind = 0
       for (k in samples) {
         if (!(samples[k] == 1 || baN[k] != ba1[k])) continue  # bytes_acked 冻结 = 控制/僵死, 排除
         rtsum += rtN[k]; sosum += soN[k]
+        n_all += ca[k] + 0; n_app += cap[k] + 0; n_probe += cpr[k] + 0
+        n_cwnd += ccw[k] + 0; n_bind += cbd[k] + 0
         mm = split(rat[k], RR, " ")
         for (i = 1; i <= mm; i++) if (RR[i] + 0 > 0) allrat[++nr] = RR[i] + 0
       }
@@ -197,8 +214,48 @@ if [ "${demand_mbps}" = "uncapped" ]; then
 else
   demand_ok=$(awk -v d="$demand_mbps" -v c="$p90_total" 'BEGIN{print (d >= 1.1*c)?1:0}')
 fi
-# formed 主证据 = 贴顶比 (PM 终审③); capacity≈tbf 辅助证据 (TBF_RATE 配置时核 p90 在 0.7-1.4x 带内)
-formed_ok=$(awk -v p50="$p50_total" -v p90="$p90_total" 'BEGIN{print (p90>0 && p50 >= 0.85*p90)?1:0}')
+# ---- R2 formed 主证据: iperf3 记账 p50 (判据与依据见脚本头 R2 块 / docs/prereg-r2-rig-gate.md) ----
+iperf_out=$(cat "$OUT"/streams/stream-*.jsonl 2>/dev/null | awk '
+  { ts = ""; bv = ""
+    if (match($0, /"ts":[0-9]+([.][0-9]+)?/)) ts = substr($0, RSTART + 5, RLENGTH - 5)
+    if (match($0, /"bps":[0-9.eE+-]+/)) bv = substr($0, RSTART + 6, RLENGTH - 6)
+    if (ts == "" || bv == "") next
+    tot[int(ts + 0.001)] += bv + 0; n++
+  }
+  END {
+    if (n == 0) { print "iperf_buckets=0 iperf_p50=-1 iperf_p90=-1"; exit }
+    m = 0
+    for (s in tot) T[++m] = tot[s]
+    for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) if (T[j] < T[i]) { x = T[i]; T[i] = T[j]; T[j] = x }
+    p50 = (m % 2) ? T[int((m + 1) / 2)] : (T[m / 2] + T[m / 2 + 1]) / 2
+    p90 = T[int(m * 9 / 10 + 0.5)]; if (p90 <= 0) p90 = T[m]
+    printf "iperf_buckets=%d iperf_p50=%.1f iperf_p90=%.1f", m, p50 / 1e6, p90 / 1e6
+  }')
+[ -n "$iperf_out" ] && eval "$iperf_out"
+# 配置容量: flow_meta TBF_RATE=400mbit → 400 (off/缺 → 0)
+tbf_mbit=0
+if [ -f "$META" ]; then
+  tbf_mbit=$(sed -n 's/.*TBF_RATE=\([0-9.]*\)mbit.*/\1/p' "$META")
+  [ -n "$tbf_mbit" ] || tbf_mbit=0
+fi
+formed_src="none"
+if [ "$iperf_buckets" -eq 0 ]; then
+  # 无 iperf 记账: 有 tbf 的 run 无法按 R2 权威口径判 formed → INVALID;
+  # 无 tbf (旧产物) 降级 ss 贴顶比, 由 formed_src 标注降级
+  if [ "$tbf_mbit" -gt 0 ]; then
+    INVALID="关键采样缺失: iperf3 记账 (streams/*.jsonl 空/不可解析) — R2 formed 无权威输入"
+  fi
+  formed_ok=$(awk -v p50="$p50_total" -v p90="$p90_total" 'BEGIN{print (p90>0 && p50 >= 0.85*p90)?1:0}')
+  formed_src="ss-degraded"
+else
+  if [ "$tbf_mbit" -gt 0 ]; then
+    formed_ok=$(awk -v p="$iperf_p50" -v c="$tbf_mbit" 'BEGIN{print (p >= 0.9*c)?1:0}')
+    formed_src="iperf-vs-tbf(0.9)"
+  else
+    formed_ok=$(awk -v p50="$iperf_p50" -v p90="$iperf_p90" 'BEGIN{print (p90>0 && p50 >= 0.85*p90)?1:0}')
+    formed_src="iperf-stick-top(0.85)"
+  fi
+fi
 if [ "$demand_ok" = "1" ] && [ "$formed_ok" = "1" ]; then formed=1; fi
 
 # ---- 三值判定 ----
@@ -215,21 +272,21 @@ if [ -n "$INVALID" ] || [ "$parse_errors" -gt 0 ] || [ "$minrtt_med" = "-1" ] ||
   VERDICT="INVALID"
   FAILURE_CLASS="measurement"
   REASON="$INVALID 解析/覆盖不足 (parse_errors=$parse_errors cov=${cov_pct}% minrtt=$minrtt_med)"
-elif [ "$jitter_ratio" != "-1" ] && [ "$(awk -v r="$jitter_ratio" 'BEGIN{print (r>=0.8)?1:0}')" != "1" ]; then
-  VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="minrtt 中位 $minrtt_med ms / 基准 ${base_rtt_ms}ms = $jitter_ratio < 0.8 (jitter 低尾污染)"
+elif [ "$jitter_ratio" != "-1" ] && [ "$(awk -v r="$jitter_ratio" -v t="$MINRTT_SRTT_MIN" 'BEGIN{print (r>=t)?1:0}')" != "1" ]; then
+  VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="minrtt 中位 $minrtt_med ms / 基准 ${base_rtt_ms}ms = $jitter_ratio < $MINRTT_SRTT_MIN (jitter 低尾污染)"
 elif [ "$(awk -v p="$spurious_pct" -v e="$excess_pct" 'BEGIN{print (p<0)?1:0}')" = "1" ]; then
   VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="ss 重传样本为空"
-elif [ "$(awk -v e="$excess_pct" 'BEGIN{print (e<=2)?1:0}')" != "1" ]; then
-  VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="超额重传 ${excess_pct}% > 2% (总重传 ${spurious_pct}% − 注入 loss ${loss_pct}%, α=1 SACK 下限)"
-elif [ "$cov_pct" != "-1" ] && [ "$(awk -v c="$cov_pct" 'BEGIN{print (c>=90)?1:0}')" != "1" ]; then
-  VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="采样覆盖率 ${cov_pct}% < 90%"
+elif [ "$(awk -v e="$excess_pct" -v t="$SPURIOUS_MAX_PCT" 'BEGIN{print (e<=t)?1:0}')" != "1" ]; then
+  VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="超额重传 ${excess_pct}% > ${SPURIOUS_MAX_PCT}% (总重传 ${spurious_pct}% − 注入 loss ${loss_pct}%, α=1 SACK 下限; R2 阈=M4 三 cell mean+3SD≈2.5)"
+elif [ "$cov_pct" != "-1" ] && [ "$(awk -v c="$cov_pct" -v t="$COVERAGE_MIN_PCT" 'BEGIN{print (c>=t)?1:0}')" != "1" ]; then
+  VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="采样覆盖率 ${cov_pct}% < ${COVERAGE_MIN_PCT}%"
 elif [ "$formed" != "1" ]; then
-  VERDICT="INCONCLUSIVE"; FAILURE_CLASS="formation"; REASON="测量有效但瓶颈未形成 (demand=$demand_mbps 贴顶比 $(awk -v a="$p50_total" -v b="$p90_total" 'BEGIN{printf "%.2f", (b>0)?a/b:0}') formed_ok=$formed_ok demand_ok=$demand_ok)"
+  VERDICT="INCONCLUSIVE"; FAILURE_CLASS="formation"; REASON="测量有效但瓶颈未形成 (demand=$demand_mbps iperf_p50=$iperf_p50 tbf=${tbf_mbit}mbit 口径=$formed_src formed_ok=$formed_ok demand_ok=$demand_ok)"
 elif [ "$app_lim_pct" = "-1" ]; then
   VERDICT="INVALID"; FAILURE_CLASS="measurement"; REASON="ss 分类样本为空 (n_all=0)"
 fi
 # binding (PM 终审②): 观测指标, 不作门
-[ -n "$REASON" ] || REASON="环境有效 + 瓶颈形成 (贴顶比达标); binding 为观测指标"
+[ -n "$REASON" ] || REASON="环境有效 + 瓶颈形成 (iperf p50 达标); binding 为观测指标"
 
 netem_sha="-"
 [ -f "$NETEM" ] && netem_sha=$(sha256sum "$NETEM" 2>/dev/null | awk '{print substr($1,1,12)}')
@@ -251,6 +308,8 @@ app_limited_pct=$app_lim_pct
 cwnd_limited_pct=$cwnd_lim_pct
 bottleneck_formed=$formed
 capacity_est_mbps=$p90_total demand_mbps=$demand_mbps p50_total=$p50_total
+iperf_p50_mbps=$iperf_p50 iperf_p90_mbps=$iperf_p90 iperf_buckets=$iperf_buckets
+tbf_ref_mbps=$tbf_mbit formed_src=$formed_src
 coverage_ticks=$ss_ticks/$ticks (cov=${cov_pct}%)
 csv_rows=$ticks badmaxmin=$badmaxmin parse_errors=$parse_errors
 netem_sha=$netem_sha
