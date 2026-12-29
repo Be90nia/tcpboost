@@ -33,6 +33,9 @@ GREEDY_WARMUP_SEC="${GREEDY_WARMUP_SEC:-60}"
 # min_rtt 锁进 6.6ms 低尾 → BDP 低估 20-60x → cwnd 受限/伪重传 (M4 审计实锤);
 # 慢性效应实验需要 per-flow 状态活满全程, 旋转必须 ≥ DURATION
 JITTER_PCT="${JITTER_PCT:-0}"
+# Rig 瓶颈元素 (V2, PM 批准): tbf 管速率, netem 只管 delay/loss — 挂 netem 子级
+# (被测路径之外), yve 先例: tbf 校准瓶颈精度好于 netem rate; 空=off
+TBF_RATE="${TBF_RATE:-}"
 
 ts="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT="$LOG_ROOT/$ts"
@@ -110,16 +113,18 @@ if [ "$IFACE" = "lo" ]; then
   tc qdisc add dev lo parent 1:4 handle 40: netem delay "${DELAY_MS}ms" ${JIT_ARG}loss "$LOSS" 2>/dev/null
   # 把目标 IP 重定向到 band 4 (本机 127.0.0.1)
   tc filter add dev lo protocol ip parent 1:0 prio 3 u32 match ip dst 127.0.0.1 flowid 1:4 2>/dev/null
+  # tbf 瓶颈: netem 子级 (仅被测流过 netem+tbf, 其余流量不经过)
+  [ -n "$TBF_RATE" ] && tc qdisc add dev lo parent 40: handle 50: tbf rate "$TBF_RATE" burst 1mbit latency 50ms 2>/dev/null
 else
   tc qdisc add dev "$IFACE" root netem delay "${DELAY_MS}ms" ${JIT_ARG}loss "$LOSS" 2>/dev/null
 fi
-echo "[$(date -Iseconds)] netem 已加: $IFACE 双腿 ${DELAY_MS}ms/jitter${JITTER_PCT}%/$LOSS"
+echo "[$(date -Iseconds)] netem 已加: $IFACE 双腿 ${DELAY_MS}ms/jitter${JITTER_PCT}%/$LOSS tbf=${TBF_RATE:-off}"
 
 # Rig Validity Gate 输入: netem 配置 + hash + 流元数据 (issue #1 §2)
 tc qdisc show dev "$IFACE" > "$OUT/netem_config.txt" 2>/dev/null
 tc -s qdisc show dev "$IFACE" >> "$OUT/netem_config.txt" 2>/dev/null
-printf 'IFACE=%s DELAY_MS=%s JITTER_PCT=%s LOSS=%s NSTREAMS=%s APP_LIM_MBIT=%s STREAM_ROTATE_SEC=%s CC=%s started_epoch=%s\n' \
-  "$IFACE" "$DELAY_MS" "$JITTER_PCT" "$LOSS" "$NSTREAMS" "${APP_LIM_MBIT:-0}" "$STREAM_ROTATE_SEC" "$CC" "$(date +%s)" \
+printf 'IFACE=%s DELAY_MS=%s JITTER_PCT=%s LOSS=%s TBF_RATE=%s NSTREAMS=%s APP_LIM_MBIT=%s STREAM_ROTATE_SEC=%s CC=%s started_epoch=%s\n' \
+  "$IFACE" "$DELAY_MS" "$JITTER_PCT" "$LOSS" "${TBF_RATE:-off}" "$NSTREAMS" "${APP_LIM_MBIT:-0}" "$STREAM_ROTATE_SEC" "$CC" "$(date +%s)" \
   > "$OUT/flow_meta.txt"
 
 # ============ 启 iperf3 server (每流独立端口) ============

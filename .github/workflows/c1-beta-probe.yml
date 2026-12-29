@@ -59,6 +59,10 @@ on:
         description: '流旋转秒数 (默认 300; 慢性效应实验传 ≥ soak_duration, 保 per-flow 状态活满全程)'
         required: false
         default: '300'
+      tbf_rate:
+        description: 'rig 瓶颈: tbf rate 挂 netem 子级 (默认 500mbit = E0 配方; 留空=无限速瓶颈)'
+        required: false
+        default: '500mbit'
 
 permissions:
   contents: read
@@ -149,6 +153,7 @@ jobs:
              APP_LIM_MBIT='${{ inputs.app_lim_mbit }}' \
              JITTER_PCT='${{ inputs.jitter_pct }}' \
              STREAM_ROTATE_SEC='${{ inputs.rotate_sec }}' \
+             TBF_RATE='${{ inputs.tbf_rate }}' \
              /bin/bash $GITHUB_WORKSPACE/scripts/soak_test_5h.sh"
 
       - name: Upload soak artifacts
