@@ -165,8 +165,8 @@ extract_stream_json() {  # $1=raw json 文件, $2=轮转起始 epoch (整数秒)
 # = soak 时长 → 8 流全撞收尾, 仅 1 流侥幸落盘)。分析前从 raw-* 提取, 与已有行 sort -u 去重
 # (同一轮重复提取的 JSON 行字节级一致, 且 ts 首键 10 位定长 → 字典序即时间序)
 salvage_streams() {
-  local raw idx t0 tmp merged w
-  for w in $(seq 1 25); do
+  local raw idx t0 tmp merged
+  for _ in $(seq 1 25); do
     pgrep -f "iperf3 -c 127.0.0.1" > /dev/null 2>&1 || break
     sleep 0.2
   done
