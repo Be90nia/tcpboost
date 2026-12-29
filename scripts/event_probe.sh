@@ -10,6 +10,11 @@ CMD="${1:-}"
 OUT="${2:-}"
 [ -n "$CMD" ] && [ -n "$OUT" ] || { echo "usage: $0 start|stop <outdir>"; exit 2; }
 
+# kallsyms 符号解析: 首轮可行性实锤 up/refill 全词匹配缺失 (1/3), 疑为 GCC 内联后的
+# .constprop.N/.isra.N 变体或纯内联 — 按前缀子串解析完整符号名; 全无才 FATAL,
+# 部分缺失 → 继续但显式 PARTIAL 标记 (不静默降级, 可行性结论按可解析集落档)
+resolve_sym() { awk -v base="$1" 'index($3, base) == 1 { print $3; exit }' /proc/kallsyms 2>/dev/null; }
+
 find_tracing() {
   if [ -d /sys/kernel/tracing ] && [ -w /sys/kernel/tracing ]; then echo /sys/kernel/tracing; return 0; fi
   if [ -d /sys/kernel/debug/tracing ] && [ -w /sys/kernel/debug/tracing ]; then echo /sys/kernel/debug/tracing; return 0; fi
@@ -24,30 +29,41 @@ start() {
     TR=$(find_tracing) || { echo "FATAL: tracefs 不可用 (未挂载且 mount 失败 / CONFIG_TRACING?)"; exit 1; }
   }
   [ -w "$TR/kprobe_events" ] || { echo "FATAL: $TR/kprobe_events 不可写 (root? CONFIG_KPROBE_EVENTS?)"; exit 1; }
-  # 符号在位检查 (模块符号加载后 /proc/kallsyms 可见; CC=bbrplusv3 已触发模块加载)
-  local found=0 missing=""
-  local s
-  for s in bbr_start_bw_probe_up bbr_start_bw_probe_down bbr_start_bw_probe_refill; do
-    if grep -qw "$s" /proc/kallsyms; then found=$((found + 1)); else missing="$missing $s"; fi
+  # 候选: 三相位迁移点 + set_cycle_idx (每次相位迁移都调, 若未被内联 = 单探针覆盖全相位)
+  local found=0 missing="" resolved="" s full reg_ok=0
+  for s in bbr_start_bw_probe_up bbr_start_bw_probe_down bbr_start_bw_probe_refill bbr_set_cycle_idx; do
+    full=$(resolve_sym "$s")
+    if [ -n "$full" ]; then
+      found=$((found + 1)); resolved="$resolved $full"
+    else
+      missing="$missing $s"
+    fi
   done
-  echo "[$(date -Iseconds)] kallsyms: $found/3 probe 符号在位 (missing:${missing:- none})"
-  [ "$found" -eq 0 ] && { echo "FATAL: kallsyms 无 bbrplusv3 probe 符号 (内联/KALLSYMS 关) — 替代: measurement-only tracepoint (design M2/M5)"; exit 1; }
+  echo "[$(date -Iseconds)] kallsyms: $found/4 probe 符号可解析 (resolved:${resolved:- none} missing:${missing:- none})"
+  [ "$found" -eq 0 ] && { echo "FATAL: kallsyms 无任何 bbrplusv3 probe 符号 (内联/KALLSYMS 关) — 替代: measurement-only tracepoint (design M2/M5, 需内核改动)"; exit 1; }
+  [ "$found" -lt 4 ] && echo "WARN: 部分符号不可解析 (编译器内联) — 只挂可解析集, PARTIAL 落 probe_feasibility.txt"
+  printf '%s\n' "$resolved" > "$OUT/probe_resolved.txt"
   # 清上次残留同名探针 (异常退出恢复; 只动本脚本命名空间)
   local e
-  for e in tcpb_up tcpb_down tcpb_refill; do echo "-:$e" >> "$TR/kprobe_events" 2>/dev/null; done
-  # x86_64 arg0=%di = struct sock *sk (bbr-xanmod.c 1570/1585/1605 三函数首参)
-  echo 'p:tcpb_up bbr_start_bw_probe_up sk=%di:x64' >> "$TR/kprobe_events" || { echo "FATAL: kprobe 注册失败 bbr_start_bw_probe_up"; exit 1; }
-  echo 'p:tcpb_down bbr_start_bw_probe_down sk=%di:x64' >> "$TR/kprobe_events" || { echo "FATAL: kprobe 注册失败 bbr_start_bw_probe_down"; exit 1; }
-  echo 'p:tcpb_refill bbr_start_bw_probe_refill sk=%di:x64' >> "$TR/kprobe_events" || { echo "FATAL: kprobe 注册失败 bbr_start_bw_probe_refill"; exit 1; }
+  for e in tcpb_up tcpb_down tcpb_refill tcpb_cycle; do echo "-:$e" >> "$TR/kprobe_events" 2>/dev/null; done
+  # x86_64: arg0=%di = struct sock *sk (bbr-xanmod.c 1570/1585/1605); set_cycle_idx 另带 arg1=%si = cycle_idx
+  # 注意: 不能用 pipe|while — 子 shell 会丢 reg_ok 计数; resolved 是空格分隔的符号名, for 词循环安全
+  for sym in $resolved; do
+    [ -n "$sym" ] || continue
+    case "$sym" in
+      bbr_start_bw_probe_up*)   echo "p:tcpb_up $sym sk=%di:x64" >> "$TR/kprobe_events" && echo 1 > "$TR/events/kprobes/tcpb_up/enable" && reg_ok=$((reg_ok + 1)) ;;
+      bbr_start_bw_probe_down*)  echo "p:tcpb_down $sym sk=%di:x64" >> "$TR/kprobe_events" && echo 1 > "$TR/events/kprobes/tcpb_down/enable" && reg_ok=$((reg_ok + 1)) ;;
+      bbr_start_bw_probe_refill*) echo "p:tcpb_refill $sym sk=%di:x64" >> "$TR/kprobe_events" && echo 1 > "$TR/events/kprobes/tcpb_refill/enable" && reg_ok=$((reg_ok + 1)) ;;
+      bbr_set_cycle_idx*)        echo "p:tcpb_cycle $sym sk=%di:x64 idx=%si:x32" >> "$TR/kprobe_events" && echo 1 > "$TR/events/kprobes/tcpb_cycle/enable" && reg_ok=$((reg_ok + 1)) ;;
+    esac
+  done
+  [ "$reg_ok" -gt 0 ] || { echo "FATAL: 全部 kprobe 注册失败 (符号存在但不可挂?)"; exit 1; }
   # 加大 buffer 防高频覆盖丢事件 (30m × 8 流 × ~1 事件/2-3s ≈ 万级, 默认 buffer 通常够, 这是保险)
   echo 4096 > "$TR/buffer_size_kb" 2>/dev/null || echo "WARN: buffer_size_kb 调整失败 (沿用默认)"
-  echo 1 > "$TR/events/kprobes/tcpb_up/enable" && \
-    echo 1 > "$TR/events/kprobes/tcpb_down/enable" && \
-    echo 1 > "$TR/events/kprobes/tcpb_refill/enable" && \
-    echo 1 > "$TR/tracing_on" || { echo "FATAL: kprobe enable 失败"; exit 1; }
+  echo 1 > "$TR/tracing_on" || { echo "FATAL: tracing_on 失败"; exit 1; }
   nohup cat "$TR/trace_pipe" > "$OUT/probe_events.raw" 2>/dev/null &
   echo $! > "$OUT/probe_events.cat.pid"
-  echo "[$(date -Iseconds)] 事件探针已挂: up/down/refill × sk; 采集 → $OUT/probe_events.raw"
+  echo "[$(date -Iseconds)] 事件探针已挂 $reg_ok 个探针; 采集 → $OUT/probe_events.raw"
 }
 
 stop() {
@@ -55,7 +71,7 @@ stop() {
   TR=$(find_tracing) || TR=""
   if [ -n "$TR" ]; then
     local e
-    for e in tcpb_up tcpb_down tcpb_refill; do
+    for e in tcpb_up tcpb_down tcpb_refill tcpb_cycle; do
       echo 0 > "$TR/events/kprobes/$e/enable" 2>/dev/null
       echo "-:$e" >> "$TR/kprobe_events" 2>/dev/null
     done
@@ -79,6 +95,7 @@ stop() {
   ' "$RAW" > "$OUT/probe_events.jsonl"
   {
     echo "kprobe 事件采集可行性 (record-only; V5 M4-P0 事件级仪器)"
+    echo "- 可解析符号: $(cat "$OUT/probe_resolved.txt" 2>/dev/null || tr '\n' ' ' < /dev/null)"
     echo "- JSONL 事件数: $(wc -l < "$OUT/probe_events.jsonl")"
     echo "- 逐相位计数 / 逐 socket (流 id = sk 指针) 计数:"
     awk -F'"' '{
