@@ -60,9 +60,9 @@ on:
         required: false
         default: '300'
       tbf_rate:
-        description: 'rig 瓶颈: tbf rate 挂 netem 子级 (默认 500mbit = E0 配方; 留空=无限速瓶颈)'
+        description: 'rig 瓶颈: tbf rate 挂 netem 子级 (默认 400mbit = E0 配方 R4: 1.4x 过载; 留空=无限速瓶颈)'
         required: false
-        default: '500mbit'
+        default: '400mbit'
 
 permissions:
   contents: read

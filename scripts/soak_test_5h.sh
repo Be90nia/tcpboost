@@ -114,7 +114,8 @@ if [ "$IFACE" = "lo" ]; then
   # 把目标 IP 重定向到 band 4 (本机 127.0.0.1)
   tc filter add dev lo protocol ip parent 1:0 prio 3 u32 match ip dst 127.0.0.1 flowid 1:4 2>/dev/null
   # tbf 瓶颈: netem 子级 (仅被测流过 netem+tbf, 其余流量不经过)
-  [ -n "$TBF_RATE" ] && tc qdisc add dev lo parent 40: handle 50: tbf rate "$TBF_RATE" burst 1mbit latency 50ms 2>/dev/null
+  # burst 单位是字节: "1mbit" 会被当比特解析成 125000B≈128Kb 微突发 (tbf 轮1 伪重传 2.06% 伪影源)
+  [ -n "$TBF_RATE" ] && tc qdisc add dev lo parent 40: handle 50: tbf rate "$TBF_RATE" burst 1mb latency 50ms 2>/dev/null
 else
   tc qdisc add dev "$IFACE" root netem delay "${DELAY_MS}ms" ${JIT_ARG}loss "$LOSS" 2>/dev/null
 fi
@@ -123,8 +124,11 @@ echo "[$(date -Iseconds)] netem 已加: $IFACE 双腿 ${DELAY_MS}ms/jitter${JITT
 # Rig Validity Gate 输入: netem 配置 + hash + 流元数据 (issue #1 §2)
 tc qdisc show dev "$IFACE" > "$OUT/netem_config.txt" 2>/dev/null
 tc -s qdisc show dev "$IFACE" >> "$OUT/netem_config.txt" 2>/dev/null
-printf 'IFACE=%s DELAY_MS=%s JITTER_PCT=%s LOSS=%s TBF_RATE=%s NSTREAMS=%s APP_LIM_MBIT=%s STREAM_ROTATE_SEC=%s CC=%s started_epoch=%s\n' \
-  "$IFACE" "$DELAY_MS" "$JITTER_PCT" "$LOSS" "${TBF_RATE:-off}" "$NSTREAMS" "${APP_LIM_MBIT:-0}" "$STREAM_ROTATE_SEC" "$CC" "$(date +%s)" \
+# BASE_RTT_MS: rig 基准 RTT = netem 单向 delay × 2 (lo 上 dst=src=127.0.0.1, 双向都过整形带) —
+# rig_gate 的 jitter 门 (minrtt/BASE ≥0.8) 以此为分母, 不用 srtt (真瓶颈 srtt 含排队, 物理必然 >minrtt)
+if [ "$IFACE" = "lo" ]; then BASE_RTT_MS=$((DELAY_MS * 2)); else BASE_RTT_MS="$DELAY_MS"; fi
+printf 'IFACE=%s DELAY_MS=%s BASE_RTT_MS=%s JITTER_PCT=%s LOSS=%s TBF_RATE=%s NSTREAMS=%s APP_LIM_MBIT=%s STREAM_ROTATE_SEC=%s CC=%s started_epoch=%s\n' \
+  "$IFACE" "$DELAY_MS" "$BASE_RTT_MS" "$JITTER_PCT" "$LOSS" "${TBF_RATE:-off}" "$NSTREAMS" "${APP_LIM_MBIT:-0}" "$STREAM_ROTATE_SEC" "$CC" "$(date +%s)" \
   > "$OUT/flow_meta.txt"
 
 # ============ 启 iperf3 server (每流独立端口) ============
