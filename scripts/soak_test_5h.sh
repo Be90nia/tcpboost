@@ -184,6 +184,7 @@ salvage_streams() {
         sort -u "$tmp" > "$merged"
       fi
       mv "$merged" "$OUT/streams/stream-$idx.jsonl"
+      chmod 0644 "$OUT/streams/stream-$idx.jsonl"   # mktemp 是 600; artifact 上传以非 root 读取 (run 52470978847 EACCES)
       rm -f "$tmp" "$raw"
     else
       rm -f "$tmp"
