@@ -73,8 +73,10 @@ COVERAGE_MIN_PCT=90
 parse_errors=0
 INVALID=""
 # eval 注入变量预声明 (shellcheck SC2154: awk 输出经 eval 赋值, 静态分析不可见)
-badmaxmin=0; ticks=0; p50_total=0; p90_total=0  # shellcheck disable=SC2034
-p50_active=0 # shellcheck disable=SC2034  # eval 注入 awk 预声明, 静态不可见
+# shellcheck disable=SC2034
+badmaxmin=0; ticks=0; p50_total=0; p90_total=0
+# shellcheck disable=SC2034  # p50_active: eval 注入 awk 预声明, 静态不可见
+p50_active=0
 minrtt_med=-1; ratio_med=-1; spurious_pct=-1; pacing_bind_pct=-1
 app_lim_pct=-1; cwnd_lim_pct=-1; probing_pct=-1; ss_ticks=0
 iperf_p50=-1; iperf_p90=-1; iperf_buckets=0
