@@ -110,7 +110,7 @@ cpu_ticks() { awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8, $5}' /proc/stat; }
 
 # ---------- 段循环 ----------
 SEG=0
-VALS=($C2_VALS)
+read -r -a VALS <<< "$C2_VALS"
 NVALS=${#VALS[@]}
 MAX_SEGS=${MAX_SEGS:-0}   # 0 = 跑到 DURATION 为止; >0 = 跑够段数就收工
 # 续跑: 已有完整段则从其后接着跑 (watchdog 重启用)

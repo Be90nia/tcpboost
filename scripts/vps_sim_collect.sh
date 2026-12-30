@@ -3,7 +3,7 @@
 # 产出: $ROOT/c2_0/{iperf3-server-<port>.log,timeseries.csv}  c2_1/{...}
 # 用法: ./vps_sim_collect.sh [RUN_DIR]   (默认取 /var/log/tcpboost-sim 下最新)
 set -u
-ROOT=${1:-$(ls -d /var/log/tcpboost-sim/*/ 2>/dev/null | grep -v run24h | sort | tail -1)}
+ROOT=${1:-$(find /var/log/tcpboost-sim -maxdepth 1 -type d ! -name '*run24h*' ! -path /var/log/tcpboost-sim -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)}
 [ -d "$ROOT" ] || { echo "FATAL: 无 run 目录"; exit 1; }
 SEGCSV="$ROOT/segments.csv"
 [ -f "$SEGCSV" ] || { echo "FATAL: 缺 $SEGCSV"; exit 1; }
@@ -16,7 +16,7 @@ done
 head -1 <(head -1 "$ROOT/seg-00/timeseries.csv") > /dev/null 2>&1
 
 # 每段: 按 c2 值把 8 个流 log 追加进对应臂; timeseries 也追加 (保留 c2 列)
-tail -n +2 "$SEGCSV" | while IFS=, read -r seg c2 s0 s1 el; do
+tail -n +2 "$SEGCSV" | while IFS=, read -r seg c2 _s0 _s1 _el; do
   [ -z "${c2:-}" ] && continue
   src="$ROOT/seg-$(printf '%02d' "$seg")"
   [ -d "$src" ] || { echo "WARN: 缺段目录 $src"; continue; }
